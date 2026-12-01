@@ -88,9 +88,9 @@ const DATA_FILE = process.env.RAILWAY_VOLUME_MOUNT_PATH
 // ============================================================
 const { AsyncLocalStorage } = require('async_hooks');
 const guildContext = new AsyncLocalStorage();
-const GUILD_KEYS = ['teams', 'coins', 'lastDaily', 'boosts', 'players', 'cityTeams', 'playerGoals', 'awards', 'liveRanking', 'rankProtectionSaves', 'starPlayersSeeded'];
+const GUILD_KEYS = ['teams', 'coins', 'lastDaily', 'boosts', 'players', 'cityTeams', 'playerGoals', 'awards', 'liveRanking', 'rankProtectionSaves', 'starPlayersSeeded', 'detentions'];
 function newGuildStore() {
-  return { teams: {}, coins: {}, lastDaily: {}, boosts: {}, players: {}, cityTeams: {}, playerGoals: {}, starPlayersSeeded: false };
+  return { teams: {}, coins: {}, lastDaily: {}, boosts: {}, players: {}, cityTeams: {}, playerGoals: {}, starPlayersSeeded: false, detentions: {} };
 }
 function currentGuildId() { return guildContext.getStore()?.guildId || '__global__'; }
 function installGuildAccessors(obj) {
@@ -2772,6 +2772,15 @@ const slashCommands = [
         .addChoices({ name: 'oldest first', value: 'oldest' }, { name: 'newest first', value: 'newest' })))
     .addSubcommand((s) => s.setName('stop').setDescription('Stop the purge running in this channel.'))
     .addSubcommand((s) => s.setName('status').setDescription('Show the purge running in this channel.')),
+  new SlashCommandBuilder().setName('cool-ones').setDescription('Mods: send someone to a holding channel for a while, then restore them.')
+    .addSubcommand((s) => s.setName('start').setDescription('Send someone to the holding channel for a set time.')
+      .addUserOption((o) => o.setName('user').setDescription('Who to send').setRequired(true))
+      .addIntegerOption((o) => o.setName('minutes').setDescription('How long').setRequired(true)
+        .addChoices({ name: '20 minutes', value: 20 }, { name: '40 minutes', value: 40 }, { name: '60 minutes', value: 60 }, { name: '90 minutes', value: 90 }))
+      .addStringOption((o) => o.setName('reason').setDescription('Why').setRequired(false)))
+    .addSubcommand((s) => s.setName('end').setDescription('Release someone early and give their roles back.')
+      .addUserOption((o) => o.setName('user').setDescription('Who to release').setRequired(true)))
+    .addSubcommand((s) => s.setName('status').setDescription('List everyone currently held.')),
   new SlashCommandBuilder().setName('awards').setDescription("Ballon d'Or winners and yearly individual awards.")
     .addSubcommand((s) => s.setName('history').setDescription("Real Ballon d'Or winners, year by year.")
       .addIntegerOption((o) => o.setName('year').setDescription('Show one year (e.g. 2012) — leave empty for the full list').setRequired(false)))
@@ -3003,6 +3012,80 @@ async function runPurge(channel, job) {
   else await job.interaction.user.send(summary).catch(() => {});
 }
 
+// ============================================================
+// /cool-ones — "detention": strip someone's roles, give them a holding
+// role that can only see one channel, then restore their old roles once
+// the time is up. Only wired up for one specific server/channel.
+// Expiry is tracked by a stored timestamp and checked on a timer rather
+// than with setTimeout, so a Render restart never loses track of who's
+// still supposed to be held — the next sweep just picks it back up.
+// ============================================================
+const DETENTION_GUILD_ID = '1324059331406069872';
+const DETENTION_CHANNEL_ID = '1532789706717401169';
+const DETENTION_ROLE_NAME = 'Detention';
+
+function canRunDetention(member) {
+  return member.permissions.has(PermissionsBitField.Flags.Administrator)
+    || member.permissions.has(PermissionsBitField.Flags.ModerateMembers)
+    || member.permissions.has(PermissionsBitField.Flags.ManageRoles);
+}
+
+// Finds the Detention role, or creates it and locks it out of every
+// channel except the holding channel. Only does that channel setup once
+// (when the role is first created) — later calls just reuse the role.
+async function getOrCreateDetentionRole(guild) {
+  let role = guild.roles.cache.find((r) => r.name === DETENTION_ROLE_NAME);
+  if (role) return role;
+  role = await guild.roles.create({
+    name: DETENTION_ROLE_NAME, color: 0x2c2f33, mentionable: false, permissions: [],
+    reason: 'Holding role for /cool-ones',
+  });
+  for (const [, channel] of guild.channels.cache) {
+    try {
+      if (channel.id === DETENTION_CHANNEL_ID) {
+        await channel.permissionOverwrites.edit(role, { ViewChannel: true, SendMessages: true, ReadMessageHistory: true });
+      } else if (channel.permissionOverwrites) {
+        await channel.permissionOverwrites.edit(role, { ViewChannel: false });
+      }
+    } catch (err) { console.error(`Detention: couldn't set up channel ${channel.id}:`, err.message || err); }
+  }
+  return role;
+}
+
+// Restores whoever `userId` was before detention and clears their record.
+// Safe to call twice (e.g. a manual /cool-ones end racing the sweep).
+async function releaseFromDetention(guild, userId, reasonNote) {
+  const store = (data.guilds[guild.id] ??= newGuildStore());
+  const record = store.detentions[userId];
+  if (!record) return false;
+  delete store.detentions[userId];
+  saveData(data);
+  try {
+    const member = await guild.members.fetch(userId);
+    const role = guild.roles.cache.find((r) => r.name === DETENTION_ROLE_NAME);
+    const kept = member.roles.cache.filter((r) => r.managed || !r.editable).map((r) => r.id);
+    const restore = record.originalRoleIds.filter((id) => guild.roles.cache.has(id));
+    const finalIds = [...new Set([...kept, ...restore])].filter((id) => !role || id !== role.id);
+    await member.roles.set(finalIds, reasonNote || 'Detention over — roles restored');
+  } catch (err) { console.error(`Detention: couldn't restore ${userId}:`, err.message || err); }
+  return true;
+}
+
+// Periodic sweep: every server's detentions are stored under
+// data.guilds[gid].detentions, so this doesn't need the AsyncLocalStorage
+// context — it reads/writes those stores directly.
+async function sweepDetentions() {
+  const guild = client.guilds.cache.get(DETENTION_GUILD_ID);
+  if (!guild) return;
+  const store = data.guilds[guild.id];
+  if (!store?.detentions) return;
+  const now = Date.now();
+  for (const userId of Object.keys(store.detentions)) {
+    if (store.detentions[userId].endsAt <= now) await releaseFromDetention(guild, userId, 'Detention time served');
+  }
+}
+setInterval(() => { sweepDetentions().catch((err) => console.error('Detention sweep failed:', err)); }, 30 * 1000);
+
 // Owner-only commands (/commentary, /execute). Only this Discord user id may use them.
 const OWNER_IDS = new Set(['1198527966972477505', '1446192510593662976', '1210348629378867240', '1412118143706595372', ...(process.env.OWNER_ID ? process.env.OWNER_ID.split(',').map((x) => x.trim()) : [])]);
 const EXECUTION_LINES = [
@@ -3055,6 +3138,7 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
           '/createplayer, /player sign/release/transfer/squad/list\n' +
           '/awards history/race/winners/ceremony (ballon d\'or + more)\n' +
           '/purge start/stop/status (admins: bulk delete messages)\n' +
+          '/cool-ones start/end/status (mods: temporary holding channel)\n' +
           '/balance, /daily, /leaderboard (coins/trophies/golden boot/\n' +
           '            ballon d\'or/league table)\n' +
           '/matchsim (full animated friendly), /penalty\n' +
@@ -3374,6 +3458,64 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
       const job = { amount, olderCutoffMs: Date.now() - olderDays * 86400000, newerCutoffMs: newerDays ? Date.now() - newerDays * 86400000 : 0, userId: fromUser?.id || null, newestFirst, deleted: 0, scanned: 0, skipped: 0, cancel: false, skipIds: new Set(), interaction };
       purgeJobs.set(channel.id, job);
       runPurge(channel, job); // runs in the background
+      return;
+    }
+    if (name === 'cool-ones') {
+      if (interaction.guildId !== DETENTION_GUILD_ID) { await interaction.reply({ content: 'This command isn\'t set up in this server.', ephemeral: true }); return; }
+      if (!canRunDetention(interaction.member)) { await interaction.reply({ content: '🟥 Mods only.', ephemeral: true }); return; }
+      const sub2 = interaction.options.getSubcommand();
+      const guild = interaction.guild;
+      const store = (data.guilds[guild.id] ??= newGuildStore());
+
+      if (sub2 === 'status') {
+        const ids = Object.keys(store.detentions || {});
+        if (!ids.length) { await interaction.reply({ content: 'No one is currently held.', ephemeral: true }); return; }
+        const lines = ids.map((uid) => {
+          const r = store.detentions[uid];
+          const mins = Math.max(0, Math.round((r.endsAt - Date.now()) / 60000));
+          return `<@${uid}> — ${mins} min left${r.reason ? ` — _${r.reason}_` : ''}`;
+        });
+        await interaction.reply({ content: lines.join('\n'), ephemeral: true, allowedMentions: { parse: [] } });
+        return;
+      }
+
+      if (sub2 === 'end') {
+        const target = interaction.options.getUser('user');
+        const released = await releaseFromDetention(guild, target.id, `Released early by ${interaction.user.tag}`);
+        await interaction.reply({ content: released ? `✅ **${target.username}** has been released and has their roles back.` : `**${target.username}** isn't currently held.`, ephemeral: true, allowedMentions: { parse: [] } });
+        return;
+      }
+
+      // start
+      const target = interaction.options.getUser('user');
+      const minutes = interaction.options.getInteger('minutes');
+      const reason = interaction.options.getString('reason') || 'No reason given';
+      if (!interaction.appPermissions?.has(PermissionsBitField.Flags.ManageRoles)) {
+        await interaction.reply({ content: '❌ I need the **Manage Roles** permission, with my role above the roles I need to remove.', ephemeral: true });
+        return;
+      }
+      let member;
+      try { member = await guild.members.fetch(target.id); }
+      catch { await interaction.reply({ content: `**${target.username}** isn't in this server.`, ephemeral: true }); return; }
+      if (store.detentions?.[target.id]) { await interaction.reply({ content: `**${target.username}** is already being held — use \`/cool-ones end\` first to reset it.`, ephemeral: true }); return; }
+      await interaction.deferReply({ ephemeral: true });
+      const role = await getOrCreateDetentionRole(guild);
+      if (role.position >= guild.members.me.roles.highest.position) {
+        await interaction.editReply({ content: '❌ My top role needs to be above the **Detention** role in Server Settings → Roles for this to work.' });
+        return;
+      }
+      const originalRoleIds = member.roles.cache.filter((r) => !r.managed && r.editable && r.id !== guild.id).map((r) => r.id);
+      const kept = member.roles.cache.filter((r) => r.managed || !r.editable).map((r) => r.id);
+      try {
+        await member.roles.set([...new Set([...kept, role.id])], `Detention (${minutes}m): ${reason}`);
+      } catch (err) {
+        await interaction.editReply({ content: `❌ Couldn't change their roles (${err.message || err}) — they may outrank me.` });
+        return;
+      }
+      store.detentions ??= {};
+      store.detentions[target.id] = { originalRoleIds, endsAt: Date.now() + minutes * 60000, reason, mins: minutes, moderatorId: interaction.user.id, startedAt: Date.now() };
+      saveData(data);
+      await interaction.editReply({ content: `✅ **${target.username}** has been sent to <#${DETENTION_CHANNEL_ID}> for **${minutes} minutes**. Reason: _${reason}_.` });
       return;
     }
     if (name === 'awards') {
