@@ -2,6 +2,8 @@ require('dotenv').config();
 const {
   Client, GatewayIntentBits, PermissionsBitField, EmbedBuilder, SlashCommandBuilder, REST, Routes,
   ActionRowBuilder, ButtonBuilder, ButtonStyle, ComponentType, AttachmentBuilder,
+  StringSelectMenuBuilder, RoleSelectMenuBuilder, ChannelSelectMenuBuilder, UserSelectMenuBuilder,
+  ModalBuilder, TextInputBuilder, TextInputStyle, ChannelType,
 } = require('discord.js');
 const fs = require('fs');
 
@@ -88,9 +90,16 @@ const DATA_FILE = process.env.RAILWAY_VOLUME_MOUNT_PATH
 // ============================================================
 const { AsyncLocalStorage } = require('async_hooks');
 const guildContext = new AsyncLocalStorage();
-const GUILD_KEYS = ['teams', 'coins', 'lastDaily', 'boosts', 'players', 'cityTeams', 'playerGoals', 'awards', 'liveRanking', 'rankProtectionSaves', 'starPlayersSeeded', 'detentions'];
+const GUILD_KEYS = ['teams', 'coins', 'lastDaily', 'boosts', 'players', 'cityTeams', 'playerGoals', 'awards', 'liveRanking', 'rankProtectionSaves', 'starPlayersSeeded', 'detentions', 'jobs', 'jobQuestions', 'jobApplicationsChannelId', 'vacationLogChannelId', 'employees'];
 function newGuildStore() {
-  return { teams: {}, coins: {}, lastDaily: {}, boosts: {}, players: {}, cityTeams: {}, playerGoals: {}, starPlayersSeeded: false, detentions: {} };
+  return {
+    teams: {}, coins: {}, lastDaily: {}, boosts: {}, players: {}, cityTeams: {}, playerGoals: {}, starPlayersSeeded: false, detentions: {},
+    jobs: {}, // roleId -> { name, pay }
+    jobQuestions: [], // [{ id, label, type: 'paragraph'|'choice'|'button', options?: string[] }] in order
+    jobApplicationsChannelId: null,
+    vacationLogChannelId: null,
+    employees: {}, // userId -> { roleId, bossId, hiredAt }
+  };
 }
 function currentGuildId() { return guildContext.getStore()?.guildId || '__global__'; }
 function installGuildAccessors(obj) {
@@ -2853,6 +2862,30 @@ const slashCommands = [
     .addSubcommand((s) => s.setName('bracket').setDescription('View the current knockout bracket.'))
     .addSubcommand((s) => s.setName('status').setDescription('View tournament status.'))
     .addSubcommand((s) => s.setName('end').setDescription('Cancel the current tournament. Admin only.')),
+
+  new SlashCommandBuilder().setName('jobadmin').setDescription('Admins: configure the jobs, applications and vacation system.'),
+
+  new SlashCommandBuilder().setName('job').setDescription('Apply for a job here, or check your current one.')
+    .addSubcommand((s) => s.setName('apply').setDescription('Apply for a job on this server.'))
+    .addSubcommand((s) => s.setName('status').setDescription('See your current job and boss.')),
+
+  new SlashCommandBuilder().setName('boss').setDescription('For bosses: manage the employees who report to you.')
+    .addSubcommand((s) => s.setName('give-coins').setDescription('Give one of your employees some coins.')
+      .addUserOption((o) => o.setName('employee').setDescription('Who to pay').setRequired(true))
+      .addIntegerOption((o) => o.setName('amount').setDescription('How many coins').setRequired(true).setMinValue(1)))
+    .addSubcommand((s) => s.setName('promote').setDescription('Move one of your employees to a different job role.')
+      .addUserOption((o) => o.setName('employee').setDescription('Who to promote').setRequired(true))
+      .addRoleOption((o) => o.setName('role').setDescription('Their new job role (must be set up in /jobadmin)').setRequired(true)))
+    .addSubcommand((s) => s.setName('fire').setDescription('Let go of one of your employees.')
+      .addUserOption((o) => o.setName('employee').setDescription('Who to fire').setRequired(true))),
+
+  new SlashCommandBuilder().setName('raise').setDescription('Ask your boss for a raise.')
+    .addSubcommand((s) => s.setName('request').setDescription('Send your boss a raise request.')
+      .addStringOption((o) => o.setName('reason').setDescription('Why you deserve it').setRequired(false))),
+
+  new SlashCommandBuilder().setName('vacation').setDescription('Ask your boss for time off.')
+    .addSubcommand((s) => s.setName('request').setDescription('Send your boss a vacation request.')
+      .addStringOption((o) => o.setName('reason').setDescription('Reason for the time off').setRequired(false))),
 ].map((c) => c.toJSON());
 
 const rest = new REST({ version: '10' }).setToken(process.env.BOT_TOKEN);
@@ -3101,6 +3134,225 @@ async function sweepDetentions() {
 }
 setInterval(() => { sweepDetentions().catch((err) => console.error('Sin bin sweep failed:', err)); }, 30 * 1000);
 
+// ============================================================
+// Jobs / employment system: /jobadmin (admin panel), /job apply,
+// /boss (give-coins / promote / fire), /raise request, /vacation request.
+//
+// Jobs ARE Discord roles — data.jobs maps a roleId to { name, pay }, and an
+// "employee" record (data.employees[userId] = { roleId, bossId, hiredAt })
+// is created when an admin hires someone from their application. Only
+// roles added in /jobadmin can be used to hire/promote.
+//
+// Raise and vacation requests go to the employee's boss by DM, since a
+// boss should be able to act on them without being glued to a channel.
+// Because a DM has no guildId, those DM button customIds carry the guild
+// id explicitly (ja_raise_yes:<guildId>:<employeeId>) and their handlers
+// read data.guilds[guildId] directly instead of relying on the per-
+// interaction guild context (which would resolve to the wrong — global —
+// store for a DM interaction).
+// ============================================================
+const VACATION_DURATIONS = [
+  { label: '25 minutes', ms: 25 * 60000 },
+  { label: '1 hour', ms: 60 * 60000 },
+  { label: '2 hours', ms: 2 * 60 * 60000 },
+  { label: '4 hours', ms: 4 * 60 * 60000 },
+  { label: '8 hours', ms: 8 * 60 * 60000 },
+  { label: '12 hours', ms: 12 * 60 * 60000 },
+  { label: '1 day', ms: 24 * 60 * 60000 },
+  { label: '2 days', ms: 2 * 24 * 60 * 60000 },
+  { label: '3 days', ms: 3 * 24 * 60 * 60000 },
+  { label: '5 days', ms: 5 * 24 * 60 * 60000 },
+  { label: '1 week', ms: 7 * 24 * 60 * 60000 },
+];
+
+// ---------- /jobadmin panel payloads ----------
+function jobadminMainPayload() {
+  const embed = new EmbedBuilder().setTitle('⚙️ Jobs Admin Panel').setColor(0x5865f2).setDescription('Pick a category below.');
+  const select = new StringSelectMenuBuilder().setCustomId('ja_nav').setPlaceholder('Choose a category').addOptions(
+    { label: 'Manage Job Roles', value: 'jobs', emoji: '💼' },
+    { label: 'Manage Application Questions', value: 'questions', emoji: '❓' },
+    { label: 'Set Applications Channel', value: 'appchannel', emoji: '📨' },
+    { label: 'Set Vacation Log Channel', value: 'vacchannel', emoji: '🏖️' },
+  );
+  return { content: '', embeds: [embed], components: [new ActionRowBuilder().addComponents(select)] };
+}
+function jobadminBackRow() {
+  return new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId('ja_back').setLabel('⬅️ Back').setStyle(ButtonStyle.Secondary));
+}
+function jobadminJobsPayload(guild) {
+  const entries = Object.entries(data.jobs);
+  const lines = entries.length
+    ? entries.map(([rid, j]) => `<@&${rid}> — **${j.name}**${j.pay ? ` (${j.pay.toLocaleString()} coins)` : ''}`).join('\n')
+    : '_No job roles configured yet._';
+  const embed = new EmbedBuilder().setTitle('💼 Job Roles').setColor(0x5865f2).setDescription(lines.slice(0, 4000));
+  const row = new ActionRowBuilder().addComponents(
+    new ButtonBuilder().setCustomId('ja_jobs_add').setLabel('➕ Add').setStyle(ButtonStyle.Success),
+    new ButtonBuilder().setCustomId('ja_jobs_remove').setLabel('➖ Remove').setStyle(ButtonStyle.Danger).setDisabled(!entries.length),
+  );
+  return { content: '', embeds: [embed], components: [row, jobadminBackRow()] };
+}
+function jobadminQuestionsPayload() {
+  const qs = data.jobQuestions;
+  const lines = qs.length
+    ? qs.map((q, i) => `**${i + 1}.** ${q.label} _(${q.type})_${q.options ? ` — ${q.options.join(', ')}` : ''}`).join('\n')
+    : '_No application questions configured yet._';
+  const embed = new EmbedBuilder().setTitle('❓ Application Questions').setColor(0x5865f2).setDescription(lines.slice(0, 4000));
+  const row = new ActionRowBuilder().addComponents(
+    new ButtonBuilder().setCustomId('ja_questions_add').setLabel('➕ Add').setStyle(ButtonStyle.Success),
+    new ButtonBuilder().setCustomId('ja_questions_remove').setLabel('➖ Remove').setStyle(ButtonStyle.Danger).setDisabled(!qs.length),
+  );
+  return { content: '', embeds: [embed], components: [row, jobadminBackRow()] };
+}
+
+// ---------- /job apply — per-question components ----------
+function questionPrompt(q, idx, total) { return `**Question ${idx + 1}/${total}:** ${q.label}`; }
+function questionComponents(q) {
+  if (q.type === 'paragraph') {
+    return [new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId('ja_apply_answer_btn').setLabel('✏️ Answer').setStyle(ButtonStyle.Primary))];
+  }
+  if (q.type === 'choice') {
+    return [new ActionRowBuilder().addComponents(
+      new StringSelectMenuBuilder().setCustomId('ja_apply_choice').setPlaceholder('Pick one')
+        .addOptions(q.options.map((opt, idx) => ({ label: opt.slice(0, 100), value: String(idx) }))),
+    )];
+  }
+  // one-click buttons, 5 per row
+  const rows = [];
+  for (let i = 0; i < q.options.length; i += 5) {
+    rows.push(new ActionRowBuilder().addComponents(
+      q.options.slice(i, i + 5).map((opt, j) => new ButtonBuilder().setCustomId(`ja_apply_btn:${i + j}`).setLabel(opt.slice(0, 80)).setStyle(ButtonStyle.Primary)),
+    ));
+  }
+  return rows;
+}
+
+// ---------- Hire/Reject buttons posted to the applications channel ----------
+// Runs inside the same guild context as the original button click (the
+// admin clicking Hire/Reject in the applications channel), so the normal
+// per-guild accessors (data.jobs, data.employees, …) already point at the
+// right server.
+async function handleJobApplicationReview(interaction) {
+  const guild = interaction.guild;
+  if (!guild || !interaction.member.permissions.has(PermissionsBitField.Flags.Administrator)) {
+    await interaction.reply({ content: '🟥 Admins only.', ephemeral: true }).catch(() => {});
+    return;
+  }
+  const match = interaction.customId.match(/^ja_(hire|reject):(\d+)$/);
+  if (!match) return;
+  const [, action, applicantId] = match;
+  if (action === 'reject') {
+    await interaction.update({ components: [] }).catch(() => {});
+    const applicant = await guild.members.fetch(applicantId).catch(() => null);
+    if (applicant) await applicant.send(`Your job application in **${guild.name}** was rejected.`).catch(() => {});
+    return;
+  }
+  const jobEntries = Object.entries(data.jobs);
+  if (!jobEntries.length) { await interaction.reply({ content: 'No job roles are configured yet — add one with `/jobadmin` first.', ephemeral: true }); return; }
+  const roleRow = new ActionRowBuilder().addComponents(
+    new StringSelectMenuBuilder().setCustomId('pick').setPlaceholder('Pick a job role')
+      .addOptions(jobEntries.slice(0, 25).map(([roleId, job]) => ({ label: job.name.slice(0, 100), value: roleId }))),
+  );
+  const reply = await interaction.reply({ content: 'Step 1/2 — pick the job role to hire them into:', components: [roleRow], ephemeral: true, fetchReply: true });
+  let roleClick;
+  try { roleClick = await reply.awaitMessageComponent({ filter: (i) => i.user.id === interaction.user.id, time: 120000 }); }
+  catch { await interaction.editReply({ content: 'Timed out.', components: [] }).catch(() => {}); return; }
+  const chosenRoleId = roleClick.values[0];
+  const bossRow = new ActionRowBuilder().addComponents(new UserSelectMenuBuilder().setCustomId('pick').setPlaceholder('Pick their boss'));
+  await roleClick.update({ content: 'Step 2/2 — pick their boss:', components: [bossRow] });
+  let bossClick;
+  try { bossClick = await reply.awaitMessageComponent({ filter: (i) => i.user.id === interaction.user.id, time: 120000 }); }
+  catch { await interaction.editReply({ content: 'Timed out.', components: [] }).catch(() => {}); return; }
+  const bossId = bossClick.values[0];
+  const role = guild.roles.cache.get(chosenRoleId);
+  const applicant = await guild.members.fetch(applicantId).catch(() => null);
+  if (!applicant) { await bossClick.update({ content: '❌ That applicant is no longer in the server.', components: [] }); return; }
+  try { await applicant.roles.add(chosenRoleId, 'Hired via /job apply'); }
+  catch (err) { await bossClick.update({ content: `❌ Couldn't assign the role (${err.message || err}).`, components: [] }); return; }
+  data.employees[applicantId] = { roleId: chosenRoleId, bossId, hiredAt: Date.now() };
+  saveData(data);
+  await bossClick.update({ content: `✅ **${applicant.user.username}** hired as **${role?.name || 'the role'}**, reporting to <@${bossId}>.`, components: [] });
+  await applicant.send(`🎉 You were hired in **${guild.name}** as **${role?.name || 'a new role'}**! Your boss is <@${bossId}>.`).catch(() => {});
+  await interaction.message.edit({ components: [] }).catch(() => {}); // strip buttons off the original public post
+}
+
+// ---------- Raise/vacation decision buttons, sent to the boss by DM ----------
+// These run OUTSIDE any guild context (a DM has no guildId), so they
+// resolve the right server's store explicitly via the guildId embedded in
+// the customId, rather than the normal per-guild accessors.
+async function handleRaiseDecision(interaction) {
+  const m = interaction.customId.match(/^ja_raise_(yes|no):(\d+):(\d+)$/);
+  if (!m) return;
+  const [, decision, guildId, employeeId] = m;
+  const store = (data.guilds[guildId] ??= newGuildStore());
+  const emp = store.employees[employeeId];
+  const guild = client.guilds.cache.get(guildId);
+  if (!emp || emp.bossId !== interaction.user.id) {
+    await interaction.update({ content: 'This request is no longer valid for you.', components: [] }).catch(() => {});
+    return;
+  }
+  if (decision === 'no') {
+    await interaction.update({ content: '❌ You denied this raise request.', components: [] });
+    const emMember = guild ? await guild.members.fetch(employeeId).catch(() => null) : null;
+    if (emMember) await emMember.send(`Your raise request${guild ? ` in **${guild.name}**` : ''} was denied.`).catch(() => {});
+    return;
+  }
+  const modal = new ModalBuilder().setCustomId('ja_raise_amount_modal').setTitle('Raise amount')
+    .addComponents(new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('amount').setLabel('Coins to add').setStyle(TextInputStyle.Short).setRequired(true).setPlaceholder('e.g. 5000')));
+  await interaction.showModal(modal);
+  let submitted;
+  try { submitted = await interaction.awaitModalSubmit({ filter: (m2) => m2.user.id === interaction.user.id, time: 120000 }); }
+  catch { return; }
+  const amount = Math.max(0, parseInt((submitted.fields.getTextInputValue('amount') || '').replace(/[^0-9]/g, ''), 10) || 0);
+  if (!amount) { await submitted.update({ content: "❌ That's not a valid amount — nothing was added.", components: [] }); return; }
+  store.coins[employeeId] = (store.coins[employeeId] || 0) + amount;
+  saveData(data);
+  await submitted.update({ content: `✅ Added **${amount.toLocaleString()}** coins.`, components: [] });
+  const emMember = guild ? await guild.members.fetch(employeeId).catch(() => null) : null;
+  if (emMember) await emMember.send(`🎉 Your raise request${guild ? ` in **${guild.name}**` : ''} was approved — **${amount.toLocaleString()}** coins added!`).catch(() => {});
+}
+async function handleVacationDecision(interaction) {
+  const m = interaction.customId.match(/^ja_vac_(yes|no):(\d+):(\d+)$/);
+  if (!m) return;
+  const [, decision, guildId, employeeId] = m;
+  const store = (data.guilds[guildId] ??= newGuildStore());
+  const emp = store.employees[employeeId];
+  const guild = client.guilds.cache.get(guildId);
+  if (!emp || emp.bossId !== interaction.user.id) {
+    await interaction.update({ content: 'This request is no longer valid for you.', components: [] }).catch(() => {});
+    return;
+  }
+  if (decision === 'no') {
+    await interaction.update({ content: '❌ You denied this vacation request.', components: [] });
+    const emMember = guild ? await guild.members.fetch(employeeId).catch(() => null) : null;
+    if (emMember) await emMember.send(`Your vacation request${guild ? ` in **${guild.name}**` : ''} was denied.`).catch(() => {});
+    return;
+  }
+  const select = new StringSelectMenuBuilder().setCustomId('pick').setPlaceholder('Pick a duration')
+    .addOptions(VACATION_DURATIONS.map((d, idx) => ({ label: d.label, value: String(idx) })));
+  await interaction.update({ content: 'Pick how long to approve:', components: [new ActionRowBuilder().addComponents(select)] });
+  let picked;
+  try { picked = await interaction.message.awaitMessageComponent({ filter: (i) => i.user.id === interaction.user.id, time: 120000 }); }
+  catch { await interaction.editReply({ content: 'Timed out — no vacation was granted.', components: [] }).catch(() => {}); return; }
+  const dur = VACATION_DURATIONS[parseInt(picked.values[0], 10)];
+  await picked.update({ content: `✅ Approved **${dur.label}** of vacation.`, components: [] });
+  const emMember = guild ? await guild.members.fetch(employeeId).catch(() => null) : null;
+  if (emMember) await emMember.send(`🏖️ Your vacation request${guild ? ` in **${guild.name}**` : ''} was approved for **${dur.label}**.`).catch(() => {});
+  if (guild && store.vacationLogChannelId) {
+    const logChannel = guild.channels.cache.get(store.vacationLogChannelId);
+    if (logChannel?.isTextBased?.()) {
+      const endsAt = Date.now() + dur.ms;
+      await logChannel.send({
+        embeds: [new EmbedBuilder().setTitle('🏖️ Vacation Approved').setColor(0x1abc9c).addFields(
+          { name: 'Employee', value: `<@${employeeId}>`, inline: true },
+          { name: 'Approved by', value: `<@${interaction.user.id}>`, inline: true },
+          { name: 'Duration', value: dur.label, inline: true },
+          { name: 'Ends', value: `<t:${Math.floor(endsAt / 1000)}:F>`, inline: false },
+        )],
+      }).catch(() => {});
+    }
+  }
+}
+
 // Owner-only commands (/commentary, /execute). Only this Discord user id may use them.
 const OWNER_IDS = new Set(['1198527966972477505', '1446192510593662976', '1210348629378867240', '1412118143706595372', ...(process.env.OWNER_ID ? process.env.OWNER_ID.split(',').map((x) => x.trim()) : [])]);
 const EXECUTION_LINES = [
@@ -3140,6 +3392,17 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
       return;
     }
 
+    // Job-system buttons that aren't consumed by a local collector: the
+    // hire/reject buttons posted in the applications channel, and the
+    // raise/vacation approve/deny buttons sent to a boss by DM (no guild
+    // context there, so they're matched by customId prefix, not guild).
+    if (interaction.isButton()) {
+      const id = interaction.customId;
+      if (id.startsWith('ja_hire:') || id.startsWith('ja_reject:')) { await handleJobApplicationReview(interaction); return; }
+      if (id.startsWith('ja_raise_yes:') || id.startsWith('ja_raise_no:')) { await handleRaiseDecision(interaction); return; }
+      if (id.startsWith('ja_vac_yes:') || id.startsWith('ja_vac_no:')) { await handleVacationDecision(interaction); return; }
+    }
+
     if (!interaction.isChatInputCommand() || !interaction.guild) return;
     const name = interaction.commandName;
     const sub = interaction.options.getSubcommand(false);
@@ -3164,6 +3427,11 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
           '            (groups-only tournaments end here)\n' +
           '/tournament advancegroups/start/bracket/status/end\n' +
           '            (knockout tournaments)\n' +
+          '/jobadmin (admins: set up job roles, application questions,\n' +
+          '            applications/vacation-log channels)\n' +
+          '/job apply/status, /raise request, /vacation request\n' +
+          '/boss give-coins/promote/fire (for whoever a job\'s employee\n' +
+          '            reports to)\n' +
           '```',
       });
       return;
@@ -3532,6 +3800,291 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
       await interaction.editReply({ content: `✅ **${target.username}** has been sent to <#${detentionChannel.id}> for **${minutes} minutes**. Reason: _${reason}_.` });
       return;
     }
+
+    if (name === 'jobadmin') {
+      if (!interaction.member.permissions.has(PermissionsBitField.Flags.Administrator)) { await interaction.reply({ content: 'Admin only.', ephemeral: true }); return; }
+      const guild = interaction.guild;
+      const reply = await interaction.reply({ ...jobadminMainPayload(), ephemeral: true, fetchReply: true });
+      const collector = reply.createMessageComponentCollector({ filter: (i) => i.user.id === interaction.user.id, time: 10 * 60 * 1000 });
+      let pendingQuestion = null;
+
+      collector.on('collect', async (i) => {
+        try {
+          if (i.customId === 'ja_nav') {
+            const v = i.values[0];
+            if (v === 'jobs') { await i.update(jobadminJobsPayload(guild)); return; }
+            if (v === 'questions') { await i.update(jobadminQuestionsPayload()); return; }
+            if (v === 'appchannel') {
+              const row = new ActionRowBuilder().addComponents(new ChannelSelectMenuBuilder().setCustomId('ja_appchannel_pick').setPlaceholder('Pick a channel').setChannelTypes(ChannelType.GuildText));
+              await i.update({ content: 'Pick the channel where job applications get posted:', embeds: [], components: [row, jobadminBackRow()] });
+              return;
+            }
+            if (v === 'vacchannel') {
+              const row = new ActionRowBuilder().addComponents(new ChannelSelectMenuBuilder().setCustomId('ja_vacchannel_pick').setPlaceholder('Pick a channel').setChannelTypes(ChannelType.GuildText));
+              await i.update({ content: 'Pick the channel where approved vacations get logged:', embeds: [], components: [row, jobadminBackRow()] });
+              return;
+            }
+            return;
+          }
+          if (i.customId === 'ja_back') { await i.update(jobadminMainPayload()); return; }
+
+          if (i.customId === 'ja_appchannel_pick') {
+            data.jobApplicationsChannelId = i.values[0];
+            saveData(data);
+            await i.update({ content: `✅ Applications channel set to <#${i.values[0]}>.`, embeds: [], components: [jobadminBackRow()] });
+            return;
+          }
+          if (i.customId === 'ja_vacchannel_pick') {
+            data.vacationLogChannelId = i.values[0];
+            saveData(data);
+            await i.update({ content: `✅ Vacation log channel set to <#${i.values[0]}>.`, embeds: [], components: [jobadminBackRow()] });
+            return;
+          }
+
+          if (i.customId === 'ja_jobs_add') {
+            const row = new ActionRowBuilder().addComponents(new RoleSelectMenuBuilder().setCustomId('ja_jobs_addrole').setPlaceholder('Pick a role to make into a job'));
+            await i.update({ content: 'Pick the role:', embeds: [], components: [row, jobadminBackRow()] });
+            return;
+          }
+          if (i.customId === 'ja_jobs_addrole') {
+            const roleId = i.values[0];
+            const role = guild.roles.cache.get(roleId);
+            const modal = new ModalBuilder().setCustomId('ja_jobpay_modal').setTitle('Job pay (optional)')
+              .addComponents(new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('pay').setLabel('Coins (optional, blank = 0)').setStyle(TextInputStyle.Short).setRequired(false)));
+            await i.showModal(modal);
+            let submitted;
+            try { submitted = await i.awaitModalSubmit({ filter: (m) => m.user.id === interaction.user.id, time: 120000 }); }
+            catch { return; }
+            const pay = parseInt((submitted.fields.getTextInputValue('pay') || '').replace(/[^0-9]/g, ''), 10) || 0;
+            data.jobs[roleId] = { name: role?.name || 'Unknown role', pay };
+            saveData(data);
+            await submitted.update(jobadminJobsPayload(guild));
+            return;
+          }
+          if (i.customId === 'ja_jobs_remove') {
+            const entries = Object.entries(data.jobs);
+            if (!entries.length) { await i.update(jobadminJobsPayload(guild)); return; }
+            const select = new StringSelectMenuBuilder().setCustomId('ja_jobs_removepick').setPlaceholder('Pick a job role to remove')
+              .addOptions(entries.slice(0, 25).map(([rid, j]) => ({ label: j.name.slice(0, 100), value: rid })));
+            await i.update({ content: 'Pick a job role to remove (this does not remove the Discord role itself):', embeds: [], components: [new ActionRowBuilder().addComponents(select), jobadminBackRow()] });
+            return;
+          }
+          if (i.customId === 'ja_jobs_removepick') {
+            delete data.jobs[i.values[0]];
+            saveData(data);
+            await i.update(jobadminJobsPayload(guild));
+            return;
+          }
+
+          if (i.customId === 'ja_questions_add') {
+            const modal = new ModalBuilder().setCustomId('ja_q_label_modal').setTitle('New application question')
+              .addComponents(new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('label').setLabel('The question').setStyle(TextInputStyle.Paragraph).setRequired(true).setMaxLength(300)));
+            await i.showModal(modal);
+            let submitted;
+            try { submitted = await i.awaitModalSubmit({ filter: (m) => m.user.id === interaction.user.id, time: 120000 }); }
+            catch { return; }
+            pendingQuestion = { label: submitted.fields.getTextInputValue('label') };
+            const select = new StringSelectMenuBuilder().setCustomId('ja_q_type_pick').setPlaceholder('Pick an answer type').addOptions(
+              { label: 'Paragraph (free text)', value: 'paragraph' },
+              { label: 'Multiple choice (dropdown)', value: 'choice' },
+              { label: 'One-click (buttons)', value: 'button' },
+            );
+            await submitted.update({ content: `Question: "${pendingQuestion.label}"\nPick an answer type:`, embeds: [], components: [new ActionRowBuilder().addComponents(select), jobadminBackRow()] });
+            return;
+          }
+          if (i.customId === 'ja_q_type_pick') {
+            if (!pendingQuestion) { await i.update(jobadminQuestionsPayload()); return; }
+            const type = i.values[0];
+            if (type === 'paragraph') {
+              data.jobQuestions.push({ id: `q_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`, label: pendingQuestion.label, type });
+              saveData(data);
+              pendingQuestion = null;
+              await i.update(jobadminQuestionsPayload());
+              return;
+            }
+            pendingQuestion.type = type;
+            const modal = new ModalBuilder().setCustomId('ja_q_options_modal').setTitle('Answer options')
+              .addComponents(new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('options').setLabel('One option per line (up to 20)').setStyle(TextInputStyle.Paragraph).setRequired(true).setMaxLength(1000)));
+            await i.showModal(modal);
+            let submitted;
+            try { submitted = await i.awaitModalSubmit({ filter: (m) => m.user.id === interaction.user.id, time: 120000 }); }
+            catch { return; }
+            const options = submitted.fields.getTextInputValue('options').split('\n').map((s) => s.trim()).filter(Boolean).slice(0, 20);
+            if (!options.length) { await submitted.update({ content: '❌ No valid options — question not saved.', embeds: [], components: [jobadminBackRow()] }); pendingQuestion = null; return; }
+            data.jobQuestions.push({ id: `q_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`, label: pendingQuestion.label, type: pendingQuestion.type, options });
+            saveData(data);
+            pendingQuestion = null;
+            await submitted.update(jobadminQuestionsPayload());
+            return;
+          }
+          if (i.customId === 'ja_questions_remove') {
+            const qs = data.jobQuestions;
+            if (!qs.length) { await i.update(jobadminQuestionsPayload()); return; }
+            const select = new StringSelectMenuBuilder().setCustomId('ja_q_removepick').setPlaceholder('Pick a question to remove')
+              .addOptions(qs.slice(0, 25).map((q) => ({ label: q.label.slice(0, 100), value: q.id })));
+            await i.update({ content: 'Pick a question to remove:', embeds: [], components: [new ActionRowBuilder().addComponents(select), jobadminBackRow()] });
+            return;
+          }
+          if (i.customId === 'ja_q_removepick') {
+            data.jobQuestions = data.jobQuestions.filter((q) => q.id !== i.values[0]);
+            saveData(data);
+            await i.update(jobadminQuestionsPayload());
+            return;
+          }
+        } catch (err) {
+          console.error('jobadmin panel error:', err);
+          await i.reply({ content: '❌ Something went wrong.', ephemeral: true }).catch(() => {});
+        }
+      });
+      collector.on('end', async () => { await interaction.editReply({ components: [] }).catch(() => {}); });
+      return;
+    }
+
+    if (name === 'job') {
+      const sub2 = interaction.options.getSubcommand();
+      const guild = interaction.guild;
+      if (sub2 === 'status') {
+        const emp = data.employees[interaction.user.id];
+        if (!emp) { await interaction.reply({ content: "You don't have a job here yet — use `/job apply`.", ephemeral: true }); return; }
+        const roleName = guild.roles.cache.get(emp.roleId)?.name || 'Unknown role';
+        await interaction.reply({ content: `You're employed as **${roleName}**, reporting to <@${emp.bossId}>.`, ephemeral: true, allowedMentions: { parse: [] } });
+        return;
+      }
+      // apply
+      if (data.employees[interaction.user.id]) { await interaction.reply({ content: 'You already have a job here.', ephemeral: true }); return; }
+      if (!data.jobQuestions.length) { await interaction.reply({ content: 'There is no job application set up on this server yet.', ephemeral: true }); return; }
+      if (!data.jobApplicationsChannelId || !guild.channels.cache.has(data.jobApplicationsChannelId)) {
+        await interaction.reply({ content: "Job applications aren't set up on this server yet — ask an admin to run `/jobadmin`.", ephemeral: true });
+        return;
+      }
+      const questions = data.jobQuestions;
+      const answers = [];
+      const current = await interaction.reply({ content: questionPrompt(questions[0], 0, questions.length), components: questionComponents(questions[0]), ephemeral: true, fetchReply: true });
+      for (let qi = 0; qi < questions.length; qi++) {
+        const q = questions[qi];
+        let answerText;
+        let advance;
+        if (q.type === 'paragraph') {
+          let btnClick;
+          try { btnClick = await current.awaitMessageComponent({ filter: (i) => i.user.id === interaction.user.id, time: 300000 }); }
+          catch { await interaction.editReply({ content: 'Application timed out.', components: [] }).catch(() => {}); return; }
+          const modal = new ModalBuilder().setCustomId('ja_apply_answer').setTitle(q.label.slice(0, 45) || 'Answer')
+            .addComponents(new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('answer').setLabel('Your answer').setStyle(TextInputStyle.Paragraph).setRequired(true).setMaxLength(1000)));
+          await btnClick.showModal(modal);
+          let modalSubmit;
+          try { modalSubmit = await btnClick.awaitModalSubmit({ filter: (m) => m.user.id === interaction.user.id, time: 300000 }); }
+          catch { await interaction.editReply({ content: 'Application timed out.', components: [] }).catch(() => {}); return; }
+          answerText = modalSubmit.fields.getTextInputValue('answer');
+          advance = modalSubmit;
+        } else {
+          let click;
+          try { click = await current.awaitMessageComponent({ filter: (i) => i.user.id === interaction.user.id, time: 300000 }); }
+          catch { await interaction.editReply({ content: 'Application timed out.', components: [] }).catch(() => {}); return; }
+          const idx = q.type === 'choice' ? parseInt(click.values[0], 10) : parseInt(click.customId.split(':')[1], 10);
+          answerText = q.options[idx];
+          advance = click;
+        }
+        answers.push({ q: q.label, a: answerText || '—' });
+        if (qi + 1 < questions.length) await advance.update({ content: questionPrompt(questions[qi + 1], qi + 1, questions.length), components: questionComponents(questions[qi + 1]) });
+        else await advance.update({ content: '✅ Submitting your application…', components: [] });
+      }
+      const channel = guild.channels.cache.get(data.jobApplicationsChannelId);
+      const embed = new EmbedBuilder().setTitle(`📋 Job Application — ${interaction.user.username}`).setColor(0x3498db)
+        .addFields(answers.map((a) => ({ name: a.q.slice(0, 256), value: a.a.slice(0, 1024) })))
+        .setFooter({ text: `User ID: ${interaction.user.id}` });
+      const row = new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setCustomId(`ja_hire:${interaction.user.id}`).setLabel('Hire').setStyle(ButtonStyle.Success),
+        new ButtonBuilder().setCustomId(`ja_reject:${interaction.user.id}`).setLabel('Reject').setStyle(ButtonStyle.Danger),
+      );
+      await channel.send({ embeds: [embed], components: [row] }).catch(() => {});
+      await interaction.editReply({ content: '✅ Your application has been submitted!', components: [] }).catch(() => {});
+      return;
+    }
+
+    if (name === 'boss') {
+      const sub2 = interaction.options.getSubcommand();
+      const target = interaction.options.getUser('employee');
+      const guild = interaction.guild;
+      const emp = data.employees[target.id];
+      const isAdmin = interaction.member.permissions.has(PermissionsBitField.Flags.Administrator);
+      if (!emp || (emp.bossId !== interaction.user.id && !isAdmin)) {
+        await interaction.reply({ content: `**${target.username}** doesn't report to you.`, ephemeral: true });
+        return;
+      }
+      if (sub2 === 'give-coins') {
+        const amount = interaction.options.getInteger('amount');
+        addCoins(target.id, amount);
+        saveData(data);
+        await interaction.reply({ content: `✅ Gave **${target.username}** ${amount.toLocaleString()} coins.`, allowedMentions: { parse: [] } });
+        const member = await guild.members.fetch(target.id).catch(() => null);
+        if (member) await member.send(`💰 You were given **${amount.toLocaleString()}** coins by your boss in **${guild.name}**.`).catch(() => {});
+        return;
+      }
+      if (sub2 === 'promote') {
+        const role = interaction.options.getRole('role');
+        if (!data.jobs[role.id]) { await interaction.reply({ content: `**${role.name}** isn't a configured job role — add it first with \`/jobadmin\`.`, ephemeral: true }); return; }
+        const member = await guild.members.fetch(target.id).catch(() => null);
+        if (!member) { await interaction.reply({ content: `**${target.username}** isn't in this server.`, ephemeral: true }); return; }
+        const oldJobRoleIds = Object.keys(data.jobs).filter((rid) => member.roles.cache.has(rid));
+        try {
+          if (oldJobRoleIds.length) await member.roles.remove(oldJobRoleIds, 'Promoted — old job role(s) replaced');
+          await member.roles.add(role.id, 'Promoted via /boss promote');
+        } catch (err) { await interaction.reply({ content: `❌ Couldn't change their roles (${err.message || err}).`, ephemeral: true }); return; }
+        data.employees[target.id] = { ...emp, roleId: role.id };
+        saveData(data);
+        await interaction.reply({ content: `✅ **${target.username}** is now **${role.name}**.`, allowedMentions: { parse: [] } });
+        await member.send(`📈 You were promoted to **${role.name}** in **${guild.name}**!`).catch(() => {});
+        return;
+      }
+      if (sub2 === 'fire') {
+        const member = await guild.members.fetch(target.id).catch(() => null);
+        if (member && data.jobs[emp.roleId]) await member.roles.remove(emp.roleId, 'Fired via /boss fire').catch(() => {});
+        delete data.employees[target.id];
+        saveData(data);
+        await interaction.reply({ content: `✅ **${target.username}** has been let go.`, allowedMentions: { parse: [] } });
+        if (member) await member.send(`You have been let go from your job in **${guild.name}**.`).catch(() => {});
+        return;
+      }
+    }
+
+    if (name === 'raise') {
+      const emp = data.employees[interaction.user.id];
+      if (!emp) { await interaction.reply({ content: "You don't have a job here — use `/job apply` first.", ephemeral: true }); return; }
+      const reason = interaction.options.getString('reason') || 'No reason given';
+      const boss = await interaction.guild.members.fetch(emp.bossId).catch(() => null);
+      if (!boss) { await interaction.reply({ content: "Your boss isn't reachable right now.", ephemeral: true }); return; }
+      const embed = new EmbedBuilder().setTitle('💰 Raise Request').setColor(0xf1c40f)
+        .setDescription(`**${interaction.user.username}** is requesting a raise.\n**Reason:** ${reason}`)
+        .setFooter({ text: `Employee ID: ${interaction.user.id}` });
+      const row = new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setCustomId(`ja_raise_yes:${interaction.guild.id}:${interaction.user.id}`).setLabel('Approve').setStyle(ButtonStyle.Success),
+        new ButtonBuilder().setCustomId(`ja_raise_no:${interaction.guild.id}:${interaction.user.id}`).setLabel('Deny').setStyle(ButtonStyle.Danger),
+      );
+      const sent = await boss.send({ embeds: [embed], components: [row] }).catch(() => null);
+      if (!sent) { await interaction.reply({ content: "Couldn't DM your boss (they may have DMs closed) — ask them directly.", ephemeral: true }); return; }
+      await interaction.reply({ content: `✅ Raise request sent to <@${emp.bossId}>.`, ephemeral: true, allowedMentions: { parse: [] } });
+      return;
+    }
+
+    if (name === 'vacation') {
+      const emp = data.employees[interaction.user.id];
+      if (!emp) { await interaction.reply({ content: "You don't have a job here — use `/job apply` first.", ephemeral: true }); return; }
+      const reason = interaction.options.getString('reason') || 'No reason given';
+      const boss = await interaction.guild.members.fetch(emp.bossId).catch(() => null);
+      if (!boss) { await interaction.reply({ content: "Your boss isn't reachable right now.", ephemeral: true }); return; }
+      const embed = new EmbedBuilder().setTitle('🏖️ Vacation Request').setColor(0x1abc9c)
+        .setDescription(`**${interaction.user.username}** is requesting vacation.\n**Reason:** ${reason}`)
+        .setFooter({ text: `Employee ID: ${interaction.user.id} | Server: ${interaction.guild.name}` });
+      const row = new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setCustomId(`ja_vac_yes:${interaction.guild.id}:${interaction.user.id}`).setLabel('Approve').setStyle(ButtonStyle.Success),
+        new ButtonBuilder().setCustomId(`ja_vac_no:${interaction.guild.id}:${interaction.user.id}`).setLabel('Deny').setStyle(ButtonStyle.Danger),
+      );
+      const sent = await boss.send({ embeds: [embed], components: [row] }).catch(() => null);
+      if (!sent) { await interaction.reply({ content: "Couldn't DM your boss (they may have DMs closed) — ask them directly.", ephemeral: true }); return; }
+      await interaction.reply({ content: `✅ Vacation request sent to <@${emp.bossId}>.`, ephemeral: true, allowedMentions: { parse: [] } });
+      return;
+    }
+
     if (name === 'awards') {
       const sub = interaction.options.getSubcommand();
       const a = ensureAwards();
