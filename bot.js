@@ -7,7 +7,12 @@ const {
 } = require('discord.js');
 const fs = require('fs');
 
-const client = new Client({ intents: [GatewayIntentBits.Guilds] });
+// GuildMessages + MessageContent are needed for FlagsDex: catching a
+// spawned flag works by typing its name in the spawn channel, same as
+// real Ballsdex. MessageContent is a privileged intent — turn it on in
+// the Discord Developer Portal under your bot's Bot tab ("Message
+// Content Intent"), or catching will silently never trigger.
+const client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent] });
 
 // Without these, one unexpected error anywhere outside a try/catch (a bad
 // network blip, a Discord API hiccup) can silently kill the whole Node
@@ -90,7 +95,11 @@ const DATA_FILE = process.env.RAILWAY_VOLUME_MOUNT_PATH
 // ============================================================
 const { AsyncLocalStorage } = require('async_hooks');
 const guildContext = new AsyncLocalStorage();
-const GUILD_KEYS = ['teams', 'coins', 'lastDaily', 'boosts', 'players', 'cityTeams', 'playerGoals', 'awards', 'liveRanking', 'rankProtectionSaves', 'starPlayersSeeded', 'detentions', 'jobs', 'jobQuestions', 'jobApplicationsChannelId', 'vacationLogChannelId', 'employees'];
+const GUILD_KEYS = [
+  'teams', 'coins', 'lastDaily', 'boosts', 'players', 'cityTeams', 'playerGoals', 'awards', 'liveRanking', 'rankProtectionSaves', 'starPlayersSeeded', 'detentions',
+  'jobs', 'jobQuestions', 'jobApplicationsChannelId', 'vacationLogChannelId', 'employees',
+  'flagConfig', 'flagCollections', 'flagBlacklist', 'flagFriends', 'flagBlocked', 'flagTradeHistory', 'flagRarity', 'flagPrivate',
+];
 function newGuildStore() {
   return {
     teams: {}, coins: {}, lastDaily: {}, boosts: {}, players: {}, cityTeams: {}, playerGoals: {}, starPlayersSeeded: false, detentions: {},
@@ -99,6 +108,15 @@ function newGuildStore() {
     jobApplicationsChannelId: null,
     vacationLogChannelId: null,
     employees: {}, // userId -> { roleId, bossId, hiredAt }
+    // FlagsDex (Ballsdex-style collect/catch/trade game, reskinned to country flags)
+    flagConfig: { channelId: null, enabled: false, minMsgs: 15, maxMsgs: 40, tips: true, lockdown: false },
+    flagCollections: {}, // userId -> [{ id, code, name, special, caughtAt, favorite }]
+    flagBlacklist: {}, // userId -> { reason, by, at }
+    flagFriends: {}, // userId -> [userId,...]
+    flagBlocked: {}, // userId -> [userId,...]
+    flagTradeHistory: {}, // userId -> [{ withUserId, gave: [code,...], got: [code,...], at }] (capped)
+    flagRarity: {}, // countryCode -> spawn weight override (default 10)
+    flagPrivate: {}, // userId -> true if they've hidden their collection from others
   };
 }
 function currentGuildId() { return guildContext.getStore()?.guildId || '__global__'; }
@@ -2886,6 +2904,100 @@ const slashCommands = [
   new SlashCommandBuilder().setName('vacation').setDescription('Ask your boss for time off.')
     .addSubcommand((s) => s.setName('request').setDescription('Send your boss a vacation request.')
       .addStringOption((o) => o.setName('reason').setDescription('Reason for the time off').setRequired(false))),
+
+  // ---------- FlagsDex ----------
+  new SlashCommandBuilder().setName('flags').setDescription('Collect and manage the flags you\'ve caught.')
+    .addSubcommand((s) => s.setName('list').setDescription('List flags you\'ve (or someone else\'s) caught.')
+      .addUserOption((o) => o.setName('user').setDescription('Whose collection to view').setRequired(false)))
+    .addSubcommand((s) => s.setName('info').setDescription('View details of one flag you\'ve caught.')
+      .addStringOption((o) => o.setName('flag').setDescription('Which flag').setRequired(true).setAutocomplete(true)))
+    .addSubcommand((s) => s.setName('last').setDescription('Show the last flag you (or someone else) caught.')
+      .addUserOption((o) => o.setName('user').setDescription('Whose last catch to show').setRequired(false)))
+    .addSubcommand((s) => s.setName('favorite').setDescription('Toggle favorite on one of your flags.')
+      .addStringOption((o) => o.setName('flag').setDescription('Which flag').setRequired(true).setAutocomplete(true)))
+    .addSubcommand((s) => s.setName('give').setDescription('Give one of your flags to someone, for free.')
+      .addUserOption((o) => o.setName('user').setDescription('Who to give it to').setRequired(true))
+      .addStringOption((o) => o.setName('flag').setDescription('Which flag').setRequired(true).setAutocomplete(true)))
+    .addSubcommand((s) => s.setName('count').setDescription('Count how many flags you have.')
+      .addStringOption((o) => o.setName('country').setDescription('Only count this country').setRequired(false).setAutocomplete(true)))
+    .addSubcommand((s) => s.setName('duplicates').setDescription('List countries you have more than one of.'))
+    .addSubcommand((s) => s.setName('compare').setDescription('Compare your collection with someone else\'s.')
+      .addUserOption((o) => o.setName('user').setDescription('Who to compare with').setRequired(true)))
+    .addSubcommand((s) => s.setName('collection').setDescription('Show your (or someone else\'s) completion progress.')
+      .addUserOption((o) => o.setName('user').setDescription('Whose progress to show').setRequired(false))),
+
+  new SlashCommandBuilder().setName('trade').setDescription('Trade caught flags with another player.')
+    .addSubcommand((s) => s.setName('start').setDescription('Start a trade with someone.')
+      .addUserOption((o) => o.setName('user').setDescription('Who to trade with').setRequired(true)))
+    .addSubcommand((s) => s.setName('add').setDescription('Add one of your flags to the current trade.')
+      .addStringOption((o) => o.setName('flag').setDescription('Which flag').setRequired(true).setAutocomplete(true)))
+    .addSubcommand((s) => s.setName('remove').setDescription('Remove one of your flags from the current trade.')
+      .addStringOption((o) => o.setName('flag').setDescription('Which flag').setRequired(true).setAutocomplete(true)))
+    .addSubcommand((s) => s.setName('cancel').setDescription('Cancel the trade you\'re currently in.'))
+    .addSubcommand((s) => s.setName('history').setDescription('Show your past completed trades.')
+      .addUserOption((o) => o.setName('user').setDescription('Only trades with this person').setRequired(false))),
+
+  new SlashCommandBuilder().setName('collector').setDescription('Your FlagsDex profile: settings, friends and blocks.')
+    .addSubcommand((s) => s.setName('settings').setDescription('Change whether others can view your collection.')
+      .addBooleanOption((o) => o.setName('public').setDescription('Can anyone view your collection?').setRequired(true)))
+    .addSubcommand((s) => s.setName('info').setDescription('Show your own FlagsDex stats.'))
+    .addSubcommandGroup((g) => g.setName('friend').setDescription('Manage your FlagsDex friends list.')
+      .addSubcommand((s) => s.setName('add').setDescription('Add someone as a friend.').addUserOption((o) => o.setName('user').setDescription('Who to add').setRequired(true)))
+      .addSubcommand((s) => s.setName('remove').setDescription('Remove someone from your friends.').addUserOption((o) => o.setName('user').setDescription('Who to remove').setRequired(true)))
+      .addSubcommand((s) => s.setName('list').setDescription('List your friends.')))
+    .addSubcommandGroup((g) => g.setName('block').setDescription('Block people from giving/trading with you.')
+      .addSubcommand((s) => s.setName('add').setDescription('Block someone.').addUserOption((o) => o.setName('user').setDescription('Who to block').setRequired(true)))
+      .addSubcommand((s) => s.setName('remove').setDescription('Unblock someone.').addUserOption((o) => o.setName('user').setDescription('Who to unblock').setRequired(true)))
+      .addSubcommand((s) => s.setName('list').setDescription('List who you\'ve blocked.'))),
+
+  new SlashCommandBuilder().setName('flagsconfig').setDescription('Admins: configure FlagsDex for this server.')
+    .addSubcommand((s) => s.setName('channel').setDescription('Set the channel flags spawn in.')
+      .addChannelOption((o) => o.setName('channel').setDescription('The spawn channel').setRequired(true)))
+    .addSubcommand((s) => s.setName('enabled').setDescription('Turn flag spawning on or off.')
+      .addBooleanOption((o) => o.setName('on').setDescription('Enabled?').setRequired(true)))
+    .addSubcommand((s) => s.setName('tips').setDescription('Turn the "type the name to catch it" hint on or off.')
+      .addBooleanOption((o) => o.setName('on').setDescription('Show tips?').setRequired(true)))
+    .addSubcommand((s) => s.setName('status').setDescription('Show the current FlagsDex configuration.')),
+
+  new SlashCommandBuilder().setName('flagsadmin').setDescription('Admins: the full FlagsDex admin toolkit.')
+    .addSubcommand((s) => s.setName('spawn').setDescription('Force a flag to spawn right now.')
+      .addStringOption((o) => o.setName('country').setDescription('Pick one, or leave blank for random').setRequired(false).setAutocomplete(true)))
+    .addSubcommand((s) => s.setName('give').setDescription('Directly give someone a caught flag.')
+      .addUserOption((o) => o.setName('user').setDescription('Who to give it to').setRequired(true))
+      .addStringOption((o) => o.setName('country').setDescription('Which country').setRequired(true).setAutocomplete(true))
+      .addBooleanOption((o) => o.setName('special').setDescription('Make it a shiny?').setRequired(false)))
+    .addSubcommand((s) => s.setName('info').setDescription('View details of one of a user\'s caught flags.')
+      .addUserOption((o) => o.setName('user').setDescription('Whose flag').setRequired(true))
+      .addStringOption((o) => o.setName('flag').setDescription('Which flag').setRequired(true).setAutocomplete(true)))
+    .addSubcommand((s) => s.setName('delete').setDescription('Delete one of a user\'s caught flags.')
+      .addUserOption((o) => o.setName('user').setDescription('Whose flag').setRequired(true))
+      .addStringOption((o) => o.setName('flag').setDescription('Which flag').setRequired(true).setAutocomplete(true)))
+    .addSubcommand((s) => s.setName('transfer').setDescription('Force-move one of a user\'s flags to someone else.')
+      .addUserOption((o) => o.setName('user').setDescription('Current owner').setRequired(true))
+      .addStringOption((o) => o.setName('flag').setDescription('Which flag').setRequired(true).setAutocomplete(true))
+      .addUserOption((o) => o.setName('to').setDescription('New owner').setRequired(true)))
+    .addSubcommand((s) => s.setName('reset').setDescription('Wipe a user\'s whole flag collection.')
+      .addUserOption((o) => o.setName('user').setDescription('Whose collection to wipe').setRequired(true)))
+    .addSubcommand((s) => s.setName('count').setDescription('Count caught flags server-wide, with filters.')
+      .addStringOption((o) => o.setName('country').setDescription('Only count this country').setRequired(false).setAutocomplete(true))
+      .addBooleanOption((o) => o.setName('special').setDescription('Only count shiny ones').setRequired(false)))
+    .addSubcommand((s) => s.setName('rarity').setDescription('Set how often a country spawns here.')
+      .addStringOption((o) => o.setName('country').setDescription('Which country').setRequired(true).setAutocomplete(true))
+      .addIntegerOption((o) => o.setName('weight').setDescription('Spawn weight (default 10, higher = more common)').setRequired(true).setMinValue(1).setMaxValue(1000)))
+    .addSubcommand((s) => s.setName('cooldown').setDescription('Set how many messages between spawns.')
+      .addIntegerOption((o) => o.setName('min').setDescription('Minimum messages').setRequired(true).setMinValue(1))
+      .addIntegerOption((o) => o.setName('max').setDescription('Maximum messages').setRequired(true).setMinValue(1)))
+    .addSubcommand((s) => s.setName('lockdown').setDescription('Pause (or resume) all catching and trading here.')
+      .addBooleanOption((o) => o.setName('on').setDescription('Locked down?').setRequired(true)))
+    .addSubcommand((s) => s.setName('status').setDescription('Show server-wide FlagsDex stats.'))
+    .addSubcommandGroup((g) => g.setName('blacklist').setDescription('Ban/unban users from playing FlagsDex here.')
+      .addSubcommand((s) => s.setName('add').setDescription('Blacklist a user from FlagsDex.')
+        .addUserOption((o) => o.setName('user').setDescription('Who to blacklist').setRequired(true))
+        .addStringOption((o) => o.setName('reason').setDescription('Why').setRequired(false)))
+      .addSubcommand((s) => s.setName('remove').setDescription('Un-blacklist a user.')
+        .addUserOption((o) => o.setName('user').setDescription('Who to unblacklist').setRequired(true)))
+      .addSubcommand((s) => s.setName('info').setDescription('Check if a user is blacklisted and why.')
+        .addUserOption((o) => o.setName('user').setDescription('Who to check').setRequired(true)))),
 ].map((c) => c.toJSON());
 
 const rest = new REST({ version: '10' }).setToken(process.env.BOT_TOKEN);
@@ -3179,8 +3291,15 @@ function jobadminMainPayload() {
 function jobadminBackRow() {
   return new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId('ja_back').setLabel('⬅️ Back').setStyle(ButtonStyle.Secondary));
 }
-function jobadminJobsPayload(guild) {
-  const entries = Object.entries(data.jobs);
+// NOTE: these take the resolved per-guild `store` object directly rather
+// than reading data.jobs/data.jobQuestions (the AsyncLocalStorage-backed
+// accessors) because they're also called from inside the /jobadmin
+// panel's long-lived button/select collector — a `.on('collect', ...)`
+// callback runs from discord.js's own internal listener, not from inside
+// this bot's guildContext.run() wrapper, so the per-guild ALS context
+// isn't active there. A plain object reference has no such issue.
+function jobadminJobsPayload(store) {
+  const entries = Object.entries(store.jobs);
   const lines = entries.length
     ? entries.map(([rid, j]) => `<@&${rid}> — **${j.name}**${j.pay ? ` (${j.pay.toLocaleString()} coins)` : ''}`).join('\n')
     : '_No job roles configured yet._';
@@ -3191,8 +3310,8 @@ function jobadminJobsPayload(guild) {
   );
   return { content: '', embeds: [embed], components: [row, jobadminBackRow()] };
 }
-function jobadminQuestionsPayload() {
-  const qs = data.jobQuestions;
+function jobadminQuestionsPayload(store) {
+  const qs = store.jobQuestions;
   const lines = qs.length
     ? qs.map((q, i) => `**${i + 1}.** ${q.label} _(${q.type})_${q.options ? ` — ${q.options.join(', ')}` : ''}`).join('\n')
     : '_No application questions configured yet._';
@@ -3353,6 +3472,223 @@ async function handleVacationDecision(interaction) {
   }
 }
 
+// ============================================================
+// FlagsDex — a Ballsdex-style collect/catch/trade game, reskinned to
+// country flags instead of "countryballs". Modelled on the real
+// Ballsdex-Team/BallsDex-DiscordBot package layout (balls/trade/players/
+// config/admin), scaled down from its bot-global/multi-server owner
+// tooling to per-server commands, since this bot already runs one
+// self-contained economy per server:
+//   balls      -> /flags   (list/info/last/favorite/give/count/duplicates/compare/collection)
+//   trade      -> /trade   (start/add/remove/cancel/history)
+//   players    -> /collector (settings/friend/block/info) — named to avoid
+//                 clashing with this bot's existing football /player command
+//   config     -> /flagsconfig (admin: channel/enabled/tips/status)
+//   admin      -> /flagsadmin  (admin: spawn/give/info/delete/transfer/
+//                 reset/count/rarity/cooldown/lockdown/blacklist/status)
+// Uses the existing COUNTRIES list + cdnFlag() for artwork, and the
+// existing @napi-rs/canvas (canvasLib) to pixelate the flag so it has to
+// be guessed, same as real Ballsdex's "unseen" countryball art.
+// ============================================================
+const FLAG_NAME_ALIASES = {
+  usa: 'USA', america: 'USA', 'united states': 'USA', 'united states of america': 'USA', us: 'USA',
+  uk: 'United Kingdom', britain: 'United Kingdom', 'great britain': 'United Kingdom',
+  uae: 'United Arab Emirates',
+  'south korea': 'South Korea', korea: 'South Korea', 'republic of korea': 'South Korea',
+  'north korea': 'North Korea', dprk: 'North Korea',
+  'ivory coast': 'Ivory Coast', "cote d'ivoire": 'Ivory Coast',
+  'czech republic': 'Czechia',
+  drc: 'DR Congo', 'democratic republic of congo': 'DR Congo', 'congo-kinshasa': 'DR Congo', 'congo kinshasa': 'DR Congo',
+  'congo-brazzaville': 'Congo', 'congo brazzaville': 'Congo', 'republic of congo': 'Congo',
+  holland: 'Netherlands',
+  vatican: 'Vatican City',
+  burma: 'Myanmar',
+  swaziland: 'Eswatini',
+  'timor leste': 'Timor-Leste', 'east timor': 'Timor-Leste',
+};
+function normalizeGuess(s) {
+  return String(s || '').toLowerCase().trim().replace(/^the\s+/, '').replace(/[^a-z0-9 ]/g, '').replace(/\s+/g, ' ');
+}
+
+// Historical/defunct-state flags — admin-only extras (force-spawn/give),
+// never in the normal random rotation. Sourced from Wikimedia Commons via
+// the stable Special:FilePath redirect, since flagcdn.com only hosts
+// current ISO country codes. Picked to stay to politically-neutral
+// historical geography (empires, dissolved unions, former kingdoms) —
+// deliberately excludes anything that today reads as a hate symbol
+// (e.g. Nazi Germany, the Confederacy), regardless of historical accuracy.
+const HISTORICAL_FLAGS = [
+  { name: 'Soviet Union', file: 'Flag of the Soviet Union.svg' },
+  { name: 'East Germany', file: 'Flag of German Democratic Republic.svg' },
+  { name: 'Czechoslovakia', file: 'Flag of Czechoslovakia.svg' },
+  { name: 'Austria-Hungary', file: 'Flag of the Habsburg Monarchy.svg' },
+  { name: 'Ottoman Empire', file: 'Flag of the Ottoman Empire (1844–1922).svg' },
+  { name: 'Kingdom of Prussia', file: 'Flag of the Kingdom of Prussia (1803-1892).svg' },
+  { name: 'Republic of China (1912)', file: 'Flag of China (1912–1928).svg' },
+  { name: 'South Vietnam', file: 'Flag of South Vietnam.svg' },
+  { name: 'South Yemen', file: 'Flag of South Yemen.svg' },
+  { name: 'Union of South Africa', file: 'Flag of South Africa (1928–1994).svg' },
+  { name: 'Yugoslavia', file: 'Flag of the Socialist Federal Republic of Yugoslavia.svg' },
+  { name: 'Gran Colombia', file: 'Flag of Gran Colombia (1820).svg' },
+  { name: 'United Arab Republic', file: 'Flag of the United Arab Republic (1958-1971).svg' },
+  { name: 'Tibet', file: 'Flag of Tibet.svg' },
+  { name: 'Papal States', file: 'Flag of the Papal States (1808-1870).svg' },
+].map((h) => ({ name: h.name, code: `hist:${h.name}`, file: h.file, historical: true }));
+
+function flagImageUrl(code) {
+  if (typeof code === 'string' && code.startsWith('hist:')) {
+    const h = HISTORICAL_FLAGS.find((x) => x.code === code);
+    // ?width=320 asks MediaWiki's FilePath redirect for a rendered PNG at
+    // that size (these source files are .svg, which neither Discord's
+    // embed preview nor @napi-rs/canvas's loadImage can decode directly).
+    return h ? `https://commons.wikimedia.org/wiki/Special:FilePath/${encodeURIComponent(h.file)}?width=320` : null;
+  }
+  return cdnFlag(code);
+}
+
+function resolveCountryGuess(raw) {
+  const norm = normalizeGuess(raw);
+  if (!norm) return null;
+  const aliasTarget = FLAG_NAME_ALIASES[norm];
+  const targetNorm = aliasTarget ? normalizeGuess(aliasTarget) : norm;
+  return [...COUNTRIES, ...HISTORICAL_FLAGS].find((c) => normalizeGuess(c.name) === targetNorm) || null;
+}
+
+// Runtime-only spawn state (per guild) — deliberately NOT persisted. The
+// message counter changes on almost every message in the spawn channel,
+// and saveData() does a full synchronous JSON rewrite, so persisting this
+// would mean a disk write per message. Losing a countdown or a live,
+// not-yet-caught spawn on restart is a non-issue; losing a player's
+// collection would not be, and that still goes through saveData() as normal.
+const flagRuntime = new Map();
+function getFlagRuntime(guildId) {
+  if (!flagRuntime.has(guildId)) flagRuntime.set(guildId, { counter: 0, threshold: 15 + Math.floor(Math.random() * 20), pending: null });
+  return flagRuntime.get(guildId);
+}
+// Active trade sessions, also runtime-only (same reasoning as purgeJobs).
+// Keyed by a stable pair key so either participant's commands find it.
+const activeTrades = new Map();
+function tradeKey(guildId, idA, idB) { return [guildId, ...[idA, idB].sort()].join(':'); }
+
+function pickRandomCountry() {
+  const weights = data.flagRarity;
+  let total = 0;
+  const entries = COUNTRIES.map((c) => { const w = Math.max(1, weights[c.code] ?? 10); total += w; return { c, w }; });
+  let r = Math.random() * total;
+  for (const e of entries) { r -= e.w; if (r <= 0) return e.c; }
+  return entries[entries.length - 1].c;
+}
+
+// Downsamples the real flag image then scales it back up with no
+// smoothing, producing a pixelated "guess what this is" version — the
+// same role the un-labelled artwork plays in real Ballsdex. Returns null
+// (and the caller falls back to the plain flag with a text hint) if
+// @napi-rs/canvas isn't installed or the image can't be fetched.
+async function renderPixelatedFlag(code) {
+  if (!canvasLib || !canvasLib.loadImage) return null;
+  try {
+    const img = await canvasLib.loadImage(flagImageUrl(code));
+    const W = 320;
+    const H = Math.max(40, Math.round(W * (img.height / img.width)));
+    const tiny = canvasLib.createCanvas(14, Math.max(8, Math.round(14 * (H / W))));
+    tiny.getContext('2d').drawImage(img, 0, 0, tiny.width, tiny.height);
+    const out = canvasLib.createCanvas(W, H);
+    const octx = out.getContext('2d');
+    octx.imageSmoothingEnabled = false;
+    octx.drawImage(tiny, 0, 0, W, H);
+    return out.toBuffer('image/png');
+  } catch (err) { console.error('Flag pixelation failed:', err.message || err); return null; }
+}
+
+async function spawnFlag(guild, channelId, forcedCountry, forcedSpecial) {
+  const channel = guild.channels.cache.get(channelId);
+  if (!channel?.isTextBased?.()) return;
+  const country = forcedCountry || pickRandomCountry();
+  const special = forcedSpecial ?? Math.random() < 0.02;
+  const tipLine = data.flagConfig.tips ? 'Type the **country name** in this channel to catch it!' : 'Type its name to catch it!';
+  const embed = new EmbedBuilder().setTitle('🌍 A wild flag appeared!').setDescription(tipLine).setColor(0x2ecc71).setImage('attachment://flag.png');
+  let files = [];
+  const pixelated = await renderPixelatedFlag(country.code);
+  if (pixelated) {
+    files = [new AttachmentBuilder(pixelated, { name: 'flag.png' })];
+  } else {
+    embed.setImage(flagImageUrl(country.code)).setDescription(`${tipLine}\n_(install @napi-rs/canvas for a blurred guessing image)_`);
+  }
+  const msg = await channel.send({ embeds: [embed], files }).catch(() => null);
+  if (!msg) return;
+  getFlagRuntime(guild.id).pending = { code: country.code, name: country.name, special, messageId: msg.id, channelId, spawnedAt: Date.now() };
+}
+
+async function catchFlag(message, pending) {
+  const runtime = getFlagRuntime(message.guild.id);
+  if (!runtime.pending || runtime.pending.messageId !== pending.messageId) return; // already caught — avoid a double-catch race
+  runtime.pending = null;
+  const uid = message.author.id;
+  const list = (data.flagCollections[uid] ??= []);
+  const instance = { id: `f_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`, code: pending.code, name: pending.name, special: pending.special, caughtAt: Date.now(), favorite: false };
+  list.push(instance);
+  saveData(data);
+  const embed = new EmbedBuilder().setTitle(`${pending.special ? '✨ ' : ''}${message.author.username} caught ${pending.name}!`)
+    .setThumbnail(flagImageUrl(pending.code)).setColor(pending.special ? 0xf1c40f : 0x3498db)
+    .setDescription(pending.special ? 'A **shiny** catch — lucky!' : 'Added to their collection.');
+  await message.reply({ embeds: [embed], allowedMentions: { repliedUser: false } }).catch(() => message.channel.send({ embeds: [embed] }).catch(() => {}));
+}
+
+async function handleFlagMessage(message) {
+  if (message.author.bot || !message.guild) return;
+  const cfg = data.flagConfig;
+  if (!cfg.enabled || !cfg.channelId || message.channelId !== cfg.channelId) return;
+  if (cfg.lockdown) return;
+  if (data.flagBlacklist[message.author.id]) return;
+  const runtime = getFlagRuntime(message.guild.id);
+
+  if (runtime.pending) {
+    const guess = resolveCountryGuess(message.content);
+    if (guess && guess.code === runtime.pending.code) await catchFlag(message, runtime.pending);
+    return; // a message that's a (wrong or right) guess doesn't also count toward the next spawn
+  }
+
+  runtime.counter += 1;
+  if (runtime.counter >= runtime.threshold) {
+    runtime.counter = 0;
+    runtime.threshold = cfg.minMsgs + Math.floor(Math.random() * Math.max(1, cfg.maxMsgs - cfg.minMsgs + 1));
+    await spawnFlag(message.guild, cfg.channelId);
+  }
+}
+
+function flagInstanceLabel(inst) { return `${inst.special ? '✨ ' : ''}${inst.name} (#${inst.id.slice(-5)})`; }
+function findAnyFlagByName(name) { return COUNTRIES.find((c) => c.name === name) || HISTORICAL_FLAGS.find((c) => c.name === name) || null; }
+function tradeEmbed(session) {
+  const sideText = (items) => (items.length ? items.map((i) => `${i.special ? '✨ ' : ''}${i.name}`).join('\n') : '_nothing yet_');
+  return new EmbedBuilder().setTitle('🔄 Flag Trade').setColor(0xe67e22).addFields(
+    { name: `<@${session.userA}>${session.lockedA ? ' ✅ locked in' : ''}`, value: sideText(session.itemsA), inline: true },
+    { name: `<@${session.userB}>${session.lockedB ? ' ✅ locked in' : ''}`, value: sideText(session.itemsB), inline: true },
+  );
+}
+function tradeButtonsRow() {
+  return new ActionRowBuilder().addComponents(
+    new ButtonBuilder().setCustomId('ja_trade_lock').setLabel('🔒 Lock In').setStyle(ButtonStyle.Success),
+    new ButtonBuilder().setCustomId('ja_trade_cancel').setLabel('❌ Cancel').setStyle(ButtonStyle.Danger),
+  );
+}
+function findActiveTradeKeyForUser(guildId, userId) {
+  for (const [k, t] of activeTrades) { if (t.guildId === guildId && (t.userA === userId || t.userB === userId)) return k; }
+  return null;
+}
+async function updateTradeMessage(session, extra) {
+  try {
+    const channel = client.channels.cache.get(session.channelId);
+    const msg = channel && await channel.messages.fetch(session.messageId).catch(() => null);
+    if (msg) await msg.edit({ embeds: [extra?.footer ? tradeEmbed(session).setFooter({ text: extra.footer }) : tradeEmbed(session)], components: extra?.done ? [] : [tradeButtonsRow()] });
+  } catch (err) { console.error('Trade message update failed:', err); }
+}
+function recordTradeHistory(guildId, userId, withUserId, gave, got) {
+  const store = (data.guilds[guildId] ??= newGuildStore());
+  const list = (store.flagTradeHistory[userId] ??= []);
+  list.unshift({ withUserId, gave, got, at: Date.now() });
+  if (list.length > 50) list.length = 50;
+}
+
 // Owner-only commands (/commentary, /execute). Only this Discord user id may use them.
 const OWNER_IDS = new Set(['1198527966972477505', '1446192510593662976', '1210348629378867240', '1412118143706595372', ...(process.env.OWNER_ID ? process.env.OWNER_ID.split(',').map((x) => x.trim()) : [])]);
 const EXECUTION_LINES = [
@@ -3385,6 +3721,22 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
         if (sub === 'sign') pool = Object.values(data.players).filter((p) => !p.ownerId && !p.isNational);
         else pool = getSquadPlayers(interaction.user.id);
         const matches = pool.filter((p) => p.name.toLowerCase().includes(q)).slice(0, 25).map((p) => ({ name: `${p.name} (${p.position}, ${p.rating})`, value: p.name }));
+        await interaction.respond(matches);
+        return;
+      }
+      if (focused.name === 'country' && ['flags', 'trade', 'flagsadmin'].includes(interaction.commandName)) {
+        const q = focused.value.toLowerCase();
+        // /flagsadmin can also force-spawn/give the historical catalog — everyone else only ever deals in real countries.
+        const pool = interaction.commandName === 'flagsadmin' ? [...COUNTRIES, ...HISTORICAL_FLAGS.map((h) => ({ name: `🏺 ${h.name}` }))] : COUNTRIES;
+        await interaction.respond(pool.filter((c) => c.name.toLowerCase().includes(q)).slice(0, 25).map((c) => ({ name: c.name, value: c.name.replace('🏺 ', '') })));
+        return;
+      }
+      if (focused.name === 'flag' && ['flags', 'trade', 'flagsadmin'].includes(interaction.commandName)) {
+        const q = focused.value.toLowerCase();
+        // /flagsadmin targets another user's collection; everything else is the caller's own.
+        const ownerId = interaction.commandName === 'flagsadmin' ? interaction.options.getUser('user')?.id : interaction.user.id;
+        const pool = (ownerId && data.flagCollections[ownerId]) || [];
+        const matches = pool.filter((inst) => inst.name.toLowerCase().includes(q)).slice(0, 25).map((inst) => ({ name: flagInstanceLabel(inst), value: inst.id }));
         await interaction.respond(matches);
         return;
       }
@@ -3804,6 +4156,10 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
     if (name === 'jobadmin') {
       if (!interaction.member.permissions.has(PermissionsBitField.Flags.Administrator)) { await interaction.reply({ content: 'Admin only.', ephemeral: true }); return; }
       const guild = interaction.guild;
+      // Resolved directly (not the ALS accessors) because this panel's
+      // collector keeps running after this command handler returns — see
+      // the note above jobadminJobsPayload().
+      const store = (data.guilds[guild.id] ??= newGuildStore());
       const reply = await interaction.reply({ ...jobadminMainPayload(), ephemeral: true, fetchReply: true });
       const collector = reply.createMessageComponentCollector({ filter: (i) => i.user.id === interaction.user.id, time: 10 * 60 * 1000 });
       let pendingQuestion = null;
@@ -3812,8 +4168,8 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
         try {
           if (i.customId === 'ja_nav') {
             const v = i.values[0];
-            if (v === 'jobs') { await i.update(jobadminJobsPayload(guild)); return; }
-            if (v === 'questions') { await i.update(jobadminQuestionsPayload()); return; }
+            if (v === 'jobs') { await i.update(jobadminJobsPayload(store)); return; }
+            if (v === 'questions') { await i.update(jobadminQuestionsPayload(store)); return; }
             if (v === 'appchannel') {
               const row = new ActionRowBuilder().addComponents(new ChannelSelectMenuBuilder().setCustomId('ja_appchannel_pick').setPlaceholder('Pick a channel').setChannelTypes(ChannelType.GuildText));
               await i.update({ content: 'Pick the channel where job applications get posted:', embeds: [], components: [row, jobadminBackRow()] });
@@ -3829,13 +4185,13 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
           if (i.customId === 'ja_back') { await i.update(jobadminMainPayload()); return; }
 
           if (i.customId === 'ja_appchannel_pick') {
-            data.jobApplicationsChannelId = i.values[0];
+            store.jobApplicationsChannelId = i.values[0];
             saveData(data);
             await i.update({ content: `✅ Applications channel set to <#${i.values[0]}>.`, embeds: [], components: [jobadminBackRow()] });
             return;
           }
           if (i.customId === 'ja_vacchannel_pick') {
-            data.vacationLogChannelId = i.values[0];
+            store.vacationLogChannelId = i.values[0];
             saveData(data);
             await i.update({ content: `✅ Vacation log channel set to <#${i.values[0]}>.`, embeds: [], components: [jobadminBackRow()] });
             return;
@@ -3856,23 +4212,23 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
             try { submitted = await i.awaitModalSubmit({ filter: (m) => m.user.id === interaction.user.id, time: 120000 }); }
             catch { return; }
             const pay = parseInt((submitted.fields.getTextInputValue('pay') || '').replace(/[^0-9]/g, ''), 10) || 0;
-            data.jobs[roleId] = { name: role?.name || 'Unknown role', pay };
+            store.jobs[roleId] = { name: role?.name || 'Unknown role', pay };
             saveData(data);
-            await submitted.update(jobadminJobsPayload(guild));
+            await submitted.update(jobadminJobsPayload(store));
             return;
           }
           if (i.customId === 'ja_jobs_remove') {
-            const entries = Object.entries(data.jobs);
-            if (!entries.length) { await i.update(jobadminJobsPayload(guild)); return; }
+            const entries = Object.entries(store.jobs);
+            if (!entries.length) { await i.update(jobadminJobsPayload(store)); return; }
             const select = new StringSelectMenuBuilder().setCustomId('ja_jobs_removepick').setPlaceholder('Pick a job role to remove')
               .addOptions(entries.slice(0, 25).map(([rid, j]) => ({ label: j.name.slice(0, 100), value: rid })));
             await i.update({ content: 'Pick a job role to remove (this does not remove the Discord role itself):', embeds: [], components: [new ActionRowBuilder().addComponents(select), jobadminBackRow()] });
             return;
           }
           if (i.customId === 'ja_jobs_removepick') {
-            delete data.jobs[i.values[0]];
+            delete store.jobs[i.values[0]];
             saveData(data);
-            await i.update(jobadminJobsPayload(guild));
+            await i.update(jobadminJobsPayload(store));
             return;
           }
 
@@ -3893,13 +4249,13 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
             return;
           }
           if (i.customId === 'ja_q_type_pick') {
-            if (!pendingQuestion) { await i.update(jobadminQuestionsPayload()); return; }
+            if (!pendingQuestion) { await i.update(jobadminQuestionsPayload(store)); return; }
             const type = i.values[0];
             if (type === 'paragraph') {
-              data.jobQuestions.push({ id: `q_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`, label: pendingQuestion.label, type });
+              store.jobQuestions.push({ id: `q_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`, label: pendingQuestion.label, type });
               saveData(data);
               pendingQuestion = null;
-              await i.update(jobadminQuestionsPayload());
+              await i.update(jobadminQuestionsPayload(store));
               return;
             }
             pendingQuestion.type = type;
@@ -3911,24 +4267,24 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
             catch { return; }
             const options = submitted.fields.getTextInputValue('options').split('\n').map((s) => s.trim()).filter(Boolean).slice(0, 20);
             if (!options.length) { await submitted.update({ content: '❌ No valid options — question not saved.', embeds: [], components: [jobadminBackRow()] }); pendingQuestion = null; return; }
-            data.jobQuestions.push({ id: `q_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`, label: pendingQuestion.label, type: pendingQuestion.type, options });
+            store.jobQuestions.push({ id: `q_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`, label: pendingQuestion.label, type: pendingQuestion.type, options });
             saveData(data);
             pendingQuestion = null;
-            await submitted.update(jobadminQuestionsPayload());
+            await submitted.update(jobadminQuestionsPayload(store));
             return;
           }
           if (i.customId === 'ja_questions_remove') {
-            const qs = data.jobQuestions;
-            if (!qs.length) { await i.update(jobadminQuestionsPayload()); return; }
+            const qs = store.jobQuestions;
+            if (!qs.length) { await i.update(jobadminQuestionsPayload(store)); return; }
             const select = new StringSelectMenuBuilder().setCustomId('ja_q_removepick').setPlaceholder('Pick a question to remove')
               .addOptions(qs.slice(0, 25).map((q) => ({ label: q.label.slice(0, 100), value: q.id })));
             await i.update({ content: 'Pick a question to remove:', embeds: [], components: [new ActionRowBuilder().addComponents(select), jobadminBackRow()] });
             return;
           }
           if (i.customId === 'ja_q_removepick') {
-            data.jobQuestions = data.jobQuestions.filter((q) => q.id !== i.values[0]);
+            store.jobQuestions = store.jobQuestions.filter((q) => q.id !== i.values[0]);
             saveData(data);
-            await i.update(jobadminQuestionsPayload());
+            await i.update(jobadminQuestionsPayload(store));
             return;
           }
         } catch (err) {
@@ -4525,6 +4881,11 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
   }
 });
 client.on('interactionCreate', handleInteraction);
+client.on('messageCreate', (message) => {
+  guildContext.run({ guildId: message.guildId || null }, async () => {
+    try { await handleFlagMessage(message); } catch (err) { console.error('FlagsDex message handler error:', err); }
+  });
+});
 
 (async () => {
   // Pull the latest saved data from cloud storage (if configured) before
