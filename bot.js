@@ -99,6 +99,7 @@ const GUILD_KEYS = [
   'teams', 'coins', 'lastDaily', 'boosts', 'players', 'cityTeams', 'playerGoals', 'awards', 'liveRanking', 'rankProtectionSaves', 'starPlayersSeeded', 'detentions',
   'jobs', 'jobQuestions', 'jobApplicationsChannelId', 'vacationLogChannelId', 'employees',
   'flagConfig', 'flagCollections', 'flagBlacklist', 'flagFriends', 'flagBlocked', 'flagTradeHistory', 'flagRarity', 'flagPrivate', 'flagAchievements', 'flagGivenCount',
+  'flagEvents', 'flagActiveEvent', 'flagEventHistory',
 ];
 function newGuildStore() {
   return {
@@ -109,7 +110,7 @@ function newGuildStore() {
     vacationLogChannelId: null,
     employees: {}, // userId -> { roleId, bossId, hiredAt }
     // FlagsDex (Ballsdex-style collect/catch/trade game, reskinned to country flags)
-    flagConfig: { channelId: null, enabled: false, minMsgs: 15, maxMsgs: 40, tips: true, lockdown: false },
+    flagConfig: { channelId: null, enabled: false, minMinutes: 10, maxMinutes: 15, tips: true, lockdown: false },
     flagCollections: {}, // userId -> [{ id, code, name, special, caughtAt, favorite }]
     flagBlacklist: {}, // userId -> { reason, by, at }
     flagFriends: {}, // userId -> [userId,...]
@@ -119,6 +120,9 @@ function newGuildStore() {
     flagPrivate: {}, // userId -> true if they've hidden their collection from others
     flagAchievements: {}, // userId -> [achievementId,...] unlocked
     flagGivenCount: {}, // userId -> how many flags they've given away for free (for the Generous achievement)
+    flagEvents: {}, // name -> { names: [countryName,...], chance } — reusable event templates admins build once and start again later
+    flagActiveEvent: null, // { name, until, startedAt } or null — `until: null` means indefinite (runs until manually stopped)
+    flagEventHistory: [], // [{ name, startedAt, endedAt }] — past runs of an event, most recent first (capped), so a finished event is easy to find and start again
   };
 }
 function currentGuildId() { return guildContext.getStore()?.guildId || '__global__'; }
@@ -2988,9 +2992,9 @@ const slashCommands = [
     .addSubcommand((s) => s.setName('rarity').setDescription('Set how often a country spawns here.')
       .addStringOption((o) => o.setName('country').setDescription('Which country').setRequired(true).setAutocomplete(true))
       .addIntegerOption((o) => o.setName('weight').setDescription('Spawn weight (default 10, higher = more common)').setRequired(true).setMinValue(1).setMaxValue(1000)))
-    .addSubcommand((s) => s.setName('cooldown').setDescription('Set how many messages between spawns.')
-      .addIntegerOption((o) => o.setName('min').setDescription('Minimum messages').setRequired(true).setMinValue(1))
-      .addIntegerOption((o) => o.setName('max').setDescription('Maximum messages').setRequired(true).setMinValue(1)))
+    .addSubcommand((s) => s.setName('cooldown').setDescription('Set how many minutes between spawns (default 10-15).')
+      .addIntegerOption((o) => o.setName('min').setDescription('Minimum minutes').setRequired(true).setMinValue(1).setMaxValue(1440))
+      .addIntegerOption((o) => o.setName('max').setDescription('Maximum minutes').setRequired(true).setMinValue(1).setMaxValue(1440)))
     .addSubcommand((s) => s.setName('lockdown').setDescription('Pause (or resume) all catching and trading here.')
       .addBooleanOption((o) => o.setName('on').setDescription('Locked down?').setRequired(true)))
     .addSubcommand((s) => s.setName('status').setDescription('Show server-wide FlagsDex stats.'))
@@ -3001,7 +3005,20 @@ const slashCommands = [
       .addSubcommand((s) => s.setName('remove').setDescription('Un-blacklist a user.')
         .addUserOption((o) => o.setName('user').setDescription('Who to unblacklist').setRequired(true)))
       .addSubcommand((s) => s.setName('info').setDescription('Check if a user is blacklisted and why.')
-        .addUserOption((o) => o.setName('user').setDescription('Who to check').setRequired(true)))),
+        .addUserOption((o) => o.setName('user').setDescription('Who to check').setRequired(true))))
+    .addSubcommandGroup((g) => g.setName('event').setDescription('Reusable spawn events — rare bonus flags for a limited time.')
+      .addSubcommand((s) => s.setName('create').setDescription('Save a reusable event template.')
+        .addStringOption((o) => o.setName('name').setDescription('Event name').setRequired(true).setMaxLength(40))
+        .addStringOption((o) => o.setName('flags').setDescription('Comma-separated country/historical flag names').setRequired(true).setMaxLength(500))
+        .addIntegerOption((o) => o.setName('chance').setDescription('% chance each spawn pulls from it while active (default 15 = rare)').setRequired(false).setMinValue(1).setMaxValue(100)))
+      .addSubcommand((s) => s.setName('start').setDescription('Activate a saved event here, for as long as you want.')
+        .addStringOption((o) => o.setName('name').setDescription('Event to start').setRequired(true).setAutocomplete(true))
+        .addIntegerOption((o) => o.setName('minutes').setDescription('How long it stays active — leave blank to run indefinitely').setRequired(false).setMinValue(1)))
+      .addSubcommand((s) => s.setName('stop').setDescription('End the event currently running here.'))
+      .addSubcommand((s) => s.setName('list').setDescription('List saved event templates.'))
+      .addSubcommand((s) => s.setName('history').setDescription('See past event runs, ready to start again.'))
+      .addSubcommand((s) => s.setName('delete').setDescription('Delete a saved event template.')
+        .addStringOption((o) => o.setName('name').setDescription('Event to delete').setRequired(true).setAutocomplete(true)))),
 
   new SlashCommandBuilder().setName('flagsdex').setDescription('About FlagsDex, and achievements you can unlock.')
     .addSubcommand((s) => s.setName('about').setDescription('How FlagsDex works and what you can do.'))
@@ -3563,23 +3580,45 @@ function resolveCountryGuess(raw) {
   return [...COUNTRIES, ...HISTORICAL_FLAGS].find((c) => normalizeGuess(c.name) === targetNorm) || null;
 }
 
-// Runtime-only spawn state (per guild) — deliberately NOT persisted. The
-// message counter changes on almost every message in the spawn channel,
-// and saveData() does a full synchronous JSON rewrite, so persisting this
-// would mean a disk write per message. Losing a countdown or a live,
-// not-yet-caught spawn on restart is a non-issue; losing a player's
-// collection would not be, and that still goes through saveData() as normal.
+// Runtime-only spawn state (per guild) — deliberately NOT persisted. This
+// would otherwise change on every scheduler tick, and saveData() does a
+// full synchronous JSON rewrite, so persisting it would mean a disk write
+// every ~20s for every server. Losing a countdown or a live, not-yet-caught
+// spawn on restart is a non-issue; losing a player's collection would not
+// be, and that still goes through saveData() as normal.
 const flagRuntime = new Map();
 function getFlagRuntime(guildId) {
-  if (!flagRuntime.has(guildId)) flagRuntime.set(guildId, { counter: 0, threshold: 15 + Math.floor(Math.random() * 20), pending: null });
+  if (!flagRuntime.has(guildId)) flagRuntime.set(guildId, { pending: null, nextSpawnAt: 0 });
   return flagRuntime.get(guildId);
+}
+// Random delay in ms until the next spawn, per the server's configured
+// minMinutes-maxMinutes window (default 10-15 minutes).
+function nextSpawnDelayMs(cfg) {
+  const min = Math.max(1, cfg.minMinutes ?? 10);
+  const max = Math.max(min, cfg.maxMinutes ?? 15);
+  return (min + Math.random() * (max - min)) * 60 * 1000;
 }
 // Active trade sessions, also runtime-only (same reasoning as purgeJobs).
 // Keyed by a stable pair key so either participant's commands find it.
 const activeTrades = new Map();
 function tradeKey(guildId, idA, idB) { return [guildId, ...[idA, idB].sort()].join(':'); }
 
+// `until: null` means the event was started with no time limit and runs
+// until an admin stops it by hand — as long as the admin wants.
+function isEventLive(active) { return !!active && (active.until === null || active.until > Date.now()); }
+
 function pickRandomCountry() {
+  // A running event only RARELY supplies the spawn (its own `chance`, e.g.
+  // 15%) — the rest of the time spawning falls through to the normal
+  // weighted pool below, exactly like real Ballsdex's limited-event balls.
+  const active = data.flagActiveEvent;
+  if (isEventLive(active)) {
+    const tmpl = data.flagEvents[active.name];
+    if (tmpl && tmpl.names.length && Math.random() * 100 < (tmpl.chance ?? 15)) {
+      const pool = tmpl.names.map((n) => findAnyFlagByName(n)).filter(Boolean);
+      if (pool.length) return pool[Math.floor(Math.random() * pool.length)];
+    }
+  }
   const weights = data.flagRarity;
   let total = 0;
   const entries = COUNTRIES.map((c) => { const w = Math.max(1, weights[c.code] ?? 10); total += w; return { c, w }; });
@@ -3609,12 +3648,29 @@ async function renderPixelatedFlag(code) {
   } catch (err) { console.error('Flag pixelation failed:', err.message || err); return null; }
 }
 
+// Catch/Hint buttons on every spawn — these are the reliable way to catch a
+// flag: button clicks never need the privileged Message Content intent, so
+// they still work even if that intent isn't (or can't be) turned on in the
+// Developer Portal. Typing the name in chat still works too, as a second
+// path, whenever Message Content is enabled.
+function flagSpawnButtonsRow() {
+  return new ActionRowBuilder().addComponents(
+    new ButtonBuilder().setCustomId('flag_catch_btn').setLabel('Catch').setEmoji('🎣').setStyle(ButtonStyle.Success),
+    new ButtonBuilder().setCustomId('flag_hint_btn').setLabel('Hint').setEmoji('💡').setStyle(ButtonStyle.Secondary),
+  );
+}
+function buildFlagHint(pending) {
+  const letters = pending.name.replace(/[^a-zA-Z]/g, '').length;
+  const words = pending.name.trim().split(/\s+/).length;
+  return `Starts with **${pending.name.trim()[0].toUpperCase()}**, ${letters} letters${words > 1 ? ` across ${words} words` : ''}.`;
+}
+
 async function spawnFlag(guild, channelId, forcedCountry, forcedSpecial) {
   const channel = guild.channels.cache.get(channelId);
   if (!channel?.isTextBased?.()) return;
   const country = forcedCountry || pickRandomCountry();
   const special = forcedSpecial ?? Math.random() < 0.02;
-  const tipLine = data.flagConfig.tips ? 'Type the **country name** in this channel to catch it!' : 'Type its name to catch it!';
+  const tipLine = data.flagConfig.tips ? 'Type the **country name** here, or hit **Catch** below, to catch it!' : 'Type its name, or hit **Catch**, to catch it!';
   const embed = new EmbedBuilder().setTitle('🌍 A wild flag appeared!').setDescription(tipLine).setColor(0x2ecc71).setImage('attachment://flag.png');
   let files = [];
   const pixelated = await renderPixelatedFlag(country.code);
@@ -3623,26 +3679,43 @@ async function spawnFlag(guild, channelId, forcedCountry, forcedSpecial) {
   } else {
     embed.setImage(flagImageUrl(country.code)).setDescription(`${tipLine}\n_(install @napi-rs/canvas for a blurred guessing image)_`);
   }
-  const msg = await channel.send({ embeds: [embed], files }).catch(() => null);
+  const msg = await channel.send({ embeds: [embed], files, components: [flagSpawnButtonsRow()] }).catch(() => null);
   if (!msg) return;
   getFlagRuntime(guild.id).pending = { code: country.code, name: country.name, special, messageId: msg.id, channelId, spawnedAt: Date.now() };
 }
 
-async function catchFlag(message, pending) {
-  const runtime = getFlagRuntime(message.guild.id);
-  if (!runtime.pending || runtime.pending.messageId !== pending.messageId) return; // already caught — avoid a double-catch race
+// Core catch logic, shared by both catch paths (typing the name in chat, or
+// the Catch button's modal). Returns null if the flag was already caught
+// (e.g. someone else beat them to it between opening the modal and
+// submitting it) so each caller can report that instead of double-awarding.
+async function finalizeCatch(guildId, user, pending) {
+  const runtime = getFlagRuntime(guildId);
+  if (!runtime.pending || runtime.pending.messageId !== pending.messageId) return null; // already caught — avoid a double-catch race
   runtime.pending = null;
-  const uid = message.author.id;
+  const uid = user.id;
   const list = (data.flagCollections[uid] ??= []);
   const instance = { id: `f_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`, code: pending.code, name: pending.name, special: pending.special, caughtAt: Date.now(), favorite: false };
   list.push(instance);
   const newlyUnlocked = checkAchievements(uid);
   saveData(data);
-  const embed = new EmbedBuilder().setTitle(`${pending.special ? '✨ ' : ''}${message.author.username} caught ${pending.name}!`)
+  const embed = new EmbedBuilder().setTitle(`${pending.special ? '✨ ' : ''}${user.username} caught ${pending.name}!`)
     .setThumbnail(flagImageUrl(pending.code)).setColor(pending.special ? 0xf1c40f : 0x3498db)
     .setDescription(pending.special ? 'A **shiny** catch — lucky!' : 'Added to their collection.');
-  await message.reply({ embeds: [embed], allowedMentions: { repliedUser: false } }).catch(() => message.channel.send({ embeds: [embed] }).catch(() => {}));
-  if (newlyUnlocked.length) await message.channel.send({ embeds: [achievementUnlockEmbed(message.author, newlyUnlocked)] }).catch(() => {});
+  return { embed, newlyUnlocked };
+}
+
+async function catchFlag(message, pending) {
+  const result = await finalizeCatch(message.guild.id, message.author, pending);
+  if (!result) return;
+  await message.reply({ embeds: [result.embed], allowedMentions: { repliedUser: false } }).catch(() => message.channel.send({ embeds: [result.embed] }).catch(() => {}));
+  if (result.newlyUnlocked.length) await message.channel.send({ embeds: [achievementUnlockEmbed(message.author, result.newlyUnlocked)] }).catch(() => {});
+}
+
+async function catchFlagFromInteraction(submitted, pending) {
+  const result = await finalizeCatch(submitted.guild.id, submitted.user, pending);
+  if (!result) { await submitted.reply({ content: 'Too slow — someone already caught that one.', ephemeral: true }).catch(() => {}); return; }
+  await submitted.reply({ embeds: [result.embed] }).catch(() => {});
+  if (result.newlyUnlocked.length) await submitted.followUp({ embeds: [achievementUnlockEmbed(submitted.user, result.newlyUnlocked)] }).catch(() => {});
 }
 
 async function handleFlagMessage(message) {
@@ -3652,20 +3725,61 @@ async function handleFlagMessage(message) {
   if (cfg.lockdown) return;
   if (data.flagBlacklist[message.author.id]) return;
   const runtime = getFlagRuntime(message.guild.id);
+  if (!runtime.pending) return; // spawning itself is time-based now (see the scheduler below), not message-driven
 
-  if (runtime.pending) {
-    const guess = resolveCountryGuess(message.content);
-    if (guess && guess.code === runtime.pending.code) await catchFlag(message, runtime.pending);
-    return; // a message that's a (wrong or right) guess doesn't also count toward the next spawn
-  }
+  const guess = resolveCountryGuess(message.content);
+  if (guess && guess.code === runtime.pending.code) await catchFlag(message, runtime.pending);
+}
 
-  runtime.counter += 1;
-  if (runtime.counter >= runtime.threshold) {
-    runtime.counter = 0;
-    runtime.threshold = cfg.minMsgs + Math.floor(Math.random() * Math.max(1, cfg.maxMsgs - cfg.minMsgs + 1));
-    await spawnFlag(message.guild, cfg.channelId);
+// Ends the currently-running event (if any) and files it into
+// flagEventHistory so it's easy to find and start again later — the
+// template itself (data.flagEvents[name]) is never touched here, so it
+// stays reusable regardless of why this run ended. Called both when an
+// admin runs `/flagsadmin event stop` and when a timed event's `until`
+// is reached on its own (an indefinite event, `until: null`, only ever
+// ends this way via the manual stop).
+function endActiveEvent(guild, reason) {
+  const active = data.flagActiveEvent;
+  if (!active) return;
+  const history = (data.flagEventHistory ??= []);
+  history.unshift({ name: active.name, startedAt: active.startedAt, endedAt: Date.now() });
+  if (history.length > 20) history.length = 20;
+  data.flagActiveEvent = null;
+  saveData(data);
+  if (reason === 'expired' && guild && data.flagConfig.channelId) {
+    const channel = guild.channels.cache.get(data.flagConfig.channelId);
+    if (channel?.isTextBased?.()) {
+      channel.send(`⏳ The **${active.name}** event has ended. Check \`/flagsadmin event history\` to start it again whenever you want.`).catch(() => {});
+    }
   }
 }
+
+// Spawns flags on a timer (every minMinutes-maxMinutes, default 10-15) in
+// every enabled server, instead of counting chat messages — so a flag shows
+// up on a schedule even in a quiet server. Checked every 20s rather than
+// with one setTimeout per guild, so enabling/disabling or changing the
+// interval via /flagsconfig or /flagsadmin cooldown takes effect on the
+// next tick with no timers to cancel and reschedule by hand. This same
+// tick also closes out a timed event once its `until` passes — an
+// indefinite one (`until: null`) just keeps running until stopped by hand.
+setInterval(() => {
+  for (const guild of client.guilds.cache.values()) {
+    guildContext.run({ guildId: guild.id }, async () => {
+      try {
+        const active = data.flagActiveEvent;
+        if (active && active.until !== null && active.until <= Date.now()) endActiveEvent(guild, 'expired');
+        const cfg = data.flagConfig;
+        if (!cfg.enabled || !cfg.channelId || cfg.lockdown) return;
+        const runtime = getFlagRuntime(guild.id);
+        if (runtime.pending) return; // don't spawn a second one on top of an uncaught flag
+        if (!runtime.nextSpawnAt) { runtime.nextSpawnAt = Date.now() + nextSpawnDelayMs(cfg); return; } // just enabled — schedule the first one, don't spawn instantly
+        if (Date.now() < runtime.nextSpawnAt) return;
+        runtime.nextSpawnAt = Date.now() + nextSpawnDelayMs(cfg);
+        await spawnFlag(guild, cfg.channelId);
+      } catch (err) { console.error('Scheduled flag spawn failed:', err); }
+    });
+  }
+}, 20 * 1000);
 
 function flagInstanceLabel(inst) { return `${inst.special ? '✨ ' : ''}${inst.name} (#${inst.id.slice(-5)})`; }
 function findAnyFlagByName(name) { return COUNTRIES.find((c) => c.name === name) || HISTORICAL_FLAGS.find((c) => c.name === name) || null; }
@@ -3765,7 +3879,7 @@ function achievementUnlockEmbed(user, newly) {
 const OWNER_IDS = new Set(['1198527966972477505', '1446192510593662976', '1210348629378867240', '1412118143706595372', ...(process.env.OWNER_ID ? process.env.OWNER_ID.split(',').map((x) => x.trim()) : [])]);
 
 // Pings OWNER_IDS by DM whenever an admin uses /flagsadmin spawn, since a
-// forced spawn skips the normal message-counter spawn and is easy to miss.
+// forced spawn skips the normal timed spawn and is easy to miss.
 async function notifyOwnersOfAdminSpawn(guild, admin, label, amount) {
   const text = `🌍 **${admin.username}** force-spawned ${amount > 1 ? `**${amount}x** ` : ''}${label} in **${guild.name}** via \`/flagsadmin spawn\`.`;
   for (const ownerId of OWNER_IDS) {
@@ -3822,6 +3936,12 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
         await interaction.respond(matches);
         return;
       }
+      if (focused.name === 'name' && interaction.commandName === 'flagsadmin' && interaction.options.getSubcommandGroup(false) === 'event') {
+        const q = focused.value.toLowerCase();
+        const matches = Object.keys(data.flagEvents).filter((n) => n.toLowerCase().includes(q)).slice(0, 25).map((n) => ({ name: n, value: n }));
+        await interaction.respond(matches);
+        return;
+      }
       await interaction.respond([]);
       return;
     }
@@ -3835,6 +3955,36 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
       if (id.startsWith('ja_hire:') || id.startsWith('ja_reject:')) { await handleJobApplicationReview(interaction); return; }
       if (id.startsWith('ja_raise_yes:') || id.startsWith('ja_raise_no:')) { await handleRaiseDecision(interaction); return; }
       if (id.startsWith('ja_vac_yes:') || id.startsWith('ja_vac_no:')) { await handleVacationDecision(interaction); return; }
+
+      // FlagsDex's Catch/Hint buttons live on the spawn message itself
+      // (not a time-limited local collector), since a flag can sit
+      // uncaught for a long time — any click just checks the guild's
+      // current runtime.pending state fresh.
+      if (id === 'flag_catch_btn') {
+        if (!interaction.guild) return;
+        const runtime = getFlagRuntime(interaction.guild.id);
+        if (!runtime.pending) { await interaction.reply({ content: 'That flag has already been caught (or none is up right now).', ephemeral: true }); return; }
+        const modal = new ModalBuilder().setCustomId('flag_catch_modal').setTitle('Catch the flag!')
+          .addComponents(new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('guess').setLabel('Country name').setStyle(TextInputStyle.Short).setRequired(true).setMaxLength(60)));
+        await interaction.showModal(modal);
+        let submitted;
+        try { submitted = await interaction.awaitModalSubmit({ filter: (m) => m.user.id === interaction.user.id, time: 30000 }); }
+        catch { return; } // they didn't submit in time — nothing to do
+        const guessRaw = submitted.fields.getTextInputValue('guess');
+        const fresh = getFlagRuntime(interaction.guild.id); // re-check — time passed while the modal was open
+        if (!fresh.pending) { await submitted.reply({ content: 'Too slow — that flag was already caught.', ephemeral: true }).catch(() => {}); return; }
+        const guess = resolveCountryGuess(guessRaw);
+        if (!guess || guess.code !== fresh.pending.code) { await submitted.reply({ content: '❌ Not quite — give it another go!', ephemeral: true }).catch(() => {}); return; }
+        await catchFlagFromInteraction(submitted, fresh.pending);
+        return;
+      }
+      if (id === 'flag_hint_btn') {
+        if (!interaction.guild) return;
+        const runtime = getFlagRuntime(interaction.guild.id);
+        if (!runtime.pending) { await interaction.reply({ content: 'No flag is up right now.', ephemeral: true }); return; }
+        await interaction.reply({ content: `💡 ${buildFlagHint(runtime.pending)}`, ephemeral: true });
+        return;
+      }
     }
 
     if (!interaction.isChatInputCommand() || !interaction.guild) return;
@@ -3867,13 +4017,16 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
           '/boss give-coins/promote/fire (for whoever a job\'s employee\n' +
           '            reports to)\n' +
           '/flags list/info/last/favorite/give/count/duplicates/compare/\n' +
-          '            collection (FlagsDex: catch flags that spawn by\n' +
-          '            typing the country name)\n' +
+          '            collection (FlagsDex: flags spawn on a timer — hit\n' +
+          '            Catch or type the country name to catch one)\n' +
           '/trade start/add/remove/cancel/history (trade caught flags)\n' +
           '/collector settings/info, /collector friend, /collector block\n' +
           '/flagsconfig (admins: set up the FlagsDex spawn channel)\n' +
           '/flagsadmin (admins: spawn/give any flag incl. historical\n' +
-          '            ones, blacklist, rarity, lockdown, etc.)\n' +
+          '            ones, blacklist, rarity, lockdown, events, etc.)\n' +
+          '/flagsadmin event create/start/stop/list/history/delete\n' +
+          '            (reusable, rare bonus-flag events — run them for\n' +
+          '            as long as you want, or with no time limit at all)\n' +
           '/flagsdex about/achievements (how it works + unlockables)\n' +
           '```',
       });
@@ -4873,8 +5026,13 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
         const on = interaction.options.getBoolean('on');
         if (on && !cfg.channelId) { await interaction.reply({ content: 'Set a spawn channel first with `/flagsconfig channel`.', ephemeral: true }); return; }
         cfg.enabled = on;
+        // Spawn almost immediately when switching on (next scheduler tick,
+        // within 20s) instead of making the first one wait a full
+        // minMinutes-maxMinutes window — otherwise turning it on looks
+        // like nothing happened for up to 15 minutes.
+        if (on) getFlagRuntime(interaction.guild.id).nextSpawnAt = Date.now();
         saveData(data);
-        await interaction.reply({ content: `✅ FlagsDex spawning is now **${on ? 'ON' : 'OFF'}**.` });
+        await interaction.reply({ content: `✅ FlagsDex spawning is now **${on ? 'ON — first flag should appear within 20 seconds' : 'OFF'}**.` });
         return;
       }
       if (sub === 'tips') {
@@ -4889,7 +5047,7 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
           { name: 'Channel', value: cfg.channelId ? `<#${cfg.channelId}>` : '_not set_', inline: true },
           { name: 'Tips', value: cfg.tips ? 'On' : 'Off', inline: true },
           { name: 'Lockdown', value: cfg.lockdown ? '🔒 Yes' : 'No', inline: true },
-          { name: 'Spawn cooldown', value: `${cfg.minMsgs}-${cfg.maxMsgs} messages`, inline: true },
+          { name: 'Spawn interval', value: `${cfg.minMinutes}-${cfg.maxMinutes} minutes`, inline: true },
         );
         await interaction.reply({ embeds: [embed] });
         return;
@@ -4901,6 +5059,72 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
       const group = interaction.options.getSubcommandGroup(false);
       const sub = interaction.options.getSubcommand();
       const guild = interaction.guild;
+
+      if (group === 'event') {
+        if (sub === 'create') {
+          const evName = interaction.options.getString('name').trim();
+          const flagsRaw = interaction.options.getString('flags');
+          const chance = interaction.options.getInteger('chance') ?? 15;
+          const requestedNames = flagsRaw.split(',').map((s) => s.trim()).filter(Boolean);
+          const resolved = requestedNames.map((n) => findAnyFlagByName(n)).filter(Boolean);
+          if (!resolved.length) { await interaction.reply({ content: "None of those matched a country or historical flag name — check the spelling.", ephemeral: true }); return; }
+          data.flagEvents[evName] = { names: resolved.map((c) => c.name), chance };
+          saveData(data);
+          await interaction.reply({ content: `✅ Saved event **${evName}** with ${resolved.length} flag(s) (**${chance}%** chance to spawn one each time, while active). It's reusable — start it again anytime with \`/flagsadmin event start\`.` });
+          return;
+        }
+        if (sub === 'start') {
+          const evName = interaction.options.getString('name');
+          const tmpl = data.flagEvents[evName];
+          if (!tmpl) { await interaction.reply({ content: `No saved event called "${evName}". Create one first with \`/flagsadmin event create\`.`, ephemeral: true }); return; }
+          if (data.flagActiveEvent) { await interaction.reply({ content: `**${data.flagActiveEvent.name}** is already running — stop it first with \`/flagsadmin event stop\`.`, ephemeral: true }); return; }
+          const minutes = interaction.options.getInteger('minutes'); // omitted = run for as long as you want, until you stop it
+          data.flagActiveEvent = { name: evName, until: minutes ? Date.now() + minutes * 60 * 1000 : null, startedAt: Date.now() };
+          saveData(data);
+          const lengthText = minutes ? `for the next **${minutes} minutes**` : 'with **no time limit** — it\'ll keep going until you `/flagsadmin event stop` it';
+          await interaction.reply({ content: `🎉 Event **${evName}** is active ${lengthText} — each spawn has a **${tmpl.chance}%** chance of pulling from it instead of the normal pool.` });
+          return;
+        }
+        if (sub === 'stop') {
+          if (!data.flagActiveEvent) { await interaction.reply({ content: 'No event is active here.', ephemeral: true }); return; }
+          const was = data.flagActiveEvent.name;
+          endActiveEvent(interaction.guild, 'manual');
+          await interaction.reply({ content: `🛑 Stopped the **${was}** event. It's saved in \`/flagsadmin event history\` — start it again anytime with \`/flagsadmin event start\`.` });
+          return;
+        }
+        if (sub === 'list') {
+          const names = Object.keys(data.flagEvents);
+          if (!names.length) { await interaction.reply({ content: 'No saved event templates yet — make one with `/flagsadmin event create`.', ephemeral: true }); return; }
+          const active = data.flagActiveEvent;
+          const lines = names.map((n) => {
+            const t = data.flagEvents[n];
+            const live = active && active.name === n && isEventLive(active);
+            const liveText = !live ? '' : active.until === null ? ' (active, no time limit)' : ` (active, ends <t:${Math.floor(active.until / 1000)}:R>)`;
+            return `${live ? '🟢' : '⚪'} **${n}** — ${t.names.length} flag(s), ${t.chance}% chance${liveText}`;
+          });
+          await interaction.reply({ content: lines.join('\n') });
+          return;
+        }
+        if (sub === 'history') {
+          const history = data.flagEventHistory || [];
+          if (!history.length) { await interaction.reply({ content: 'No events have run here yet.', ephemeral: true }); return; }
+          const lines = history.slice(0, 15).map((h) => {
+            const stillExists = !!data.flagEvents[h.name];
+            return `**${h.name}**${stillExists ? '' : ' _(template deleted)_'} — ran <t:${Math.floor(h.startedAt / 1000)}:R>, ended <t:${Math.floor(h.endedAt / 1000)}:R>`;
+          });
+          await interaction.reply({ content: `${lines.join('\n')}\n\nReady to reuse — \`/flagsadmin event start <name>\`.` });
+          return;
+        }
+        if (sub === 'delete') {
+          const evName = interaction.options.getString('name');
+          if (!data.flagEvents[evName]) { await interaction.reply({ content: `No saved event called "${evName}".`, ephemeral: true }); return; }
+          delete data.flagEvents[evName];
+          if (data.flagActiveEvent?.name === evName) data.flagActiveEvent = null;
+          saveData(data);
+          await interaction.reply({ content: `🗑️ Deleted event **${evName}**.` });
+          return;
+        }
+      }
 
       if (group === 'blacklist') {
         const target = interaction.options.getUser('user');
@@ -5036,10 +5260,11 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
         const min = interaction.options.getInteger('min');
         const max = interaction.options.getInteger('max');
         if (max < min) { await interaction.reply({ content: '`max` has to be ≥ `min`.', ephemeral: true }); return; }
-        data.flagConfig.minMsgs = min;
-        data.flagConfig.maxMsgs = max;
+        data.flagConfig.minMinutes = min;
+        data.flagConfig.maxMinutes = max;
+        getFlagRuntime(guild.id).nextSpawnAt = Date.now() + nextSpawnDelayMs(data.flagConfig); // re-roll the countdown under the new window
         saveData(data);
-        await interaction.reply({ content: `✅ Flags now spawn every **${min}-${max}** messages.` });
+        await interaction.reply({ content: `✅ Flags now spawn every **${min}-${max}** minutes.` });
         return;
       }
 
@@ -5071,9 +5296,10 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
       if (sub === 'about') {
         const embed = new EmbedBuilder().setTitle('🌍 FlagsDex').setColor(0x3498db)
           .setDescription(
-            "Flags spawn on their own in the configured channel — just type the **country's name** in chat to catch one.\n\n" +
+            "Flags spawn on their own in the configured channel on a timer — hit the **Catch** button and type the country's name, or just type it in chat if Message Content is enabled.\n\n" +
+            'Stuck? Hit **Hint** on the spawn for a clue.\n\n' +
             '**Player commands:** `/flags`, `/trade`, `/collector`, `/flagsdex achievements`\n' +
-            '**Admin commands:** `/flagsconfig`, `/flagsadmin`\n\n' +
+            '**Admin commands:** `/flagsconfig`, `/flagsadmin` (incl. `/flagsadmin event` for reusable, rare bonus-flag events)\n\n' +
             `There are **${COUNTRIES.length}** catchable countries, plus rare 🏺 historical flags admins can force-spawn or give, and a small chance any catch comes out ✨ shiny.\n` +
             `**${ACHIEVEMENTS.length}** achievements to unlock — check \`/flagsdex achievements\`.`
           );
