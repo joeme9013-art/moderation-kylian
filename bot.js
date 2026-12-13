@@ -3010,7 +3010,8 @@ const slashCommands = [
       .addSubcommand((s) => s.setName('create').setDescription('Save a reusable event template.')
         .addStringOption((o) => o.setName('name').setDescription('Event name').setRequired(true).setMaxLength(40))
         .addStringOption((o) => o.setName('flags').setDescription('Comma-separated country/historical flag names').setRequired(true).setMaxLength(500))
-        .addIntegerOption((o) => o.setName('chance').setDescription('% chance each spawn pulls from it while active (default 15 = rare)').setRequired(false).setMinValue(1).setMaxValue(100)))
+        .addIntegerOption((o) => o.setName('chance').setDescription('% chance each spawn pulls from it while active (default 15 = rare)').setRequired(false).setMinValue(1).setMaxValue(100))
+        .addStringOption((o) => o.setName('flavor').setDescription('Custom flavor line, e.g. "It\'s a Christmassy Ball!"').setRequired(false).setMaxLength(150)))
       .addSubcommand((s) => s.setName('start').setDescription('Activate a saved event here, for as long as you want.')
         .addStringOption((o) => o.setName('name').setDescription('Event to start').setRequired(true).setAutocomplete(true))
         .addIntegerOption((o) => o.setName('minutes').setDescription('How long it stays active — leave blank to run indefinitely').setRequired(false).setMinValue(1)))
@@ -3023,7 +3024,8 @@ const slashCommands = [
   new SlashCommandBuilder().setName('flagsdex').setDescription('About FlagsDex, and achievements you can unlock.')
     .addSubcommand((s) => s.setName('about').setDescription('How FlagsDex works and what you can do.'))
     .addSubcommand((s) => s.setName('achievements').setDescription('View your (or someone else\'s) unlocked achievements.')
-      .addUserOption((o) => o.setName('user').setDescription('Whose achievements to view').setRequired(false))),
+      .addUserOption((o) => o.setName('user').setDescription('Whose achievements to view').setRequired(false)))
+    .addSubcommand((s) => s.setName('rarities').setDescription('See every rarity tier, from rarest to most common.')),
 ].map((c) => c.toJSON());
 
 const rest = new REST({ version: '10' }).setToken(process.env.BOT_TOKEN);
@@ -3559,6 +3561,14 @@ const HISTORICAL_FLAGS = [
   { name: 'United Arab Republic', file: 'Flag of the United Arab Republic (1958-1971).svg' },
   { name: 'Tibet', file: 'Flag of Tibet.svg' },
   { name: 'Papal States', file: 'Flag of the Papal States (1808-1870).svg' },
+  { name: 'Russian Empire', file: 'Flag of Russian Empire for private use (1914–1917).svg' },
+  { name: 'Qing Dynasty', file: 'Flag of China (1889–1912).svg' },
+  { name: 'Dominion of Newfoundland', file: 'Dominion of Newfoundland Red Ensign.svg' },
+  { name: 'Kingdom of the Two Sicilies', file: 'Flag of the Kingdom of the Two Sicilies (1848).svg' },
+  { name: 'Congress Poland', file: 'Banner of the Kingdom of Poland.svg' },
+  { name: 'Kingdom of Serbia', file: 'Flag of Serbia (1835–1882).svg' },
+  { name: 'Kingdom of Montenegro', file: 'Flag of Montenegro (1860–1905).svg' },
+  { name: 'Kingdom of Sikkim', file: 'Flag of Sikkim (1877-1914; 1962-1967).svg' },
 ].map((h) => ({ name: h.name, code: `hist:${h.name}`, file: h.file, historical: true }));
 
 function flagImageUrl(code) {
@@ -3607,6 +3617,37 @@ function tradeKey(guildId, idA, idB) { return [guildId, ...[idA, idB].sort()].jo
 // until an admin stops it by hand — as long as the admin wants.
 function isEventLive(active) { return !!active && (active.until === null || active.until > Date.now()); }
 
+// Rarity tiers, rarest first. A country's spawn weight (set per-country via
+// `/flagsadmin rarity`, default 10) decides its tier — lower weight means
+// it spawns less often AND is worth more. Historical flags never spawn on
+// their own (admin-only), so they're always Mythic.
+const RARITY_TIERS = [
+  { name: 'Mythic', emoji: '🟣', minWeight: 1, maxWeight: 1, value: 100 },
+  { name: 'Legendary', emoji: '🟠', minWeight: 2, maxWeight: 3, value: 50 },
+  { name: 'Epic', emoji: '🔴', minWeight: 4, maxWeight: 6, value: 25 },
+  { name: 'Rare', emoji: '🔵', minWeight: 7, maxWeight: 9, value: 12 },
+  { name: 'Uncommon', emoji: '🟢', minWeight: 10, maxWeight: 13, value: 6 },
+  { name: 'Common', emoji: '⚪', minWeight: 14, maxWeight: Infinity, value: 2 },
+];
+const HISTORICAL_TIER = { name: 'Mythic', emoji: '🏺', minWeight: 0, maxWeight: 0, value: 120 };
+function countryWeight(code) { return Math.max(1, data.flagRarity[code] ?? 10); }
+function rarityTierFor(code) {
+  if (typeof code === 'string' && code.startsWith('hist:')) return HISTORICAL_TIER;
+  const w = countryWeight(code);
+  return RARITY_TIERS.find((t) => w >= t.minWeight && w <= t.maxWeight) || RARITY_TIERS[RARITY_TIERS.length - 1];
+}
+// How much a caught instance is "worth" — its tier's base value, tripled
+// for a shiny catch and doubled again if it came from a running event
+// (so an event-sourced catch — "Tanzania, from the Christmas event" — is
+// worth noticeably more than an ordinary one of the same country).
+function flagValue(inst) {
+  const tier = rarityTierFor(inst.code);
+  let value = tier.value;
+  if (inst.special) value *= 3;
+  if (inst.fromEvent) value *= 2;
+  return Math.round(value);
+}
+
 function pickRandomCountry() {
   // A running event only RARELY supplies the spawn (its own `chance`, e.g.
   // 15%) — the rest of the time spawning falls through to the normal
@@ -3616,7 +3657,10 @@ function pickRandomCountry() {
     const tmpl = data.flagEvents[active.name];
     if (tmpl && tmpl.names.length && Math.random() * 100 < (tmpl.chance ?? 15)) {
       const pool = tmpl.names.map((n) => findAnyFlagByName(n)).filter(Boolean);
-      if (pool.length) return pool[Math.floor(Math.random() * pool.length)];
+      if (pool.length) {
+        const picked = pool[Math.floor(Math.random() * pool.length)];
+        return { ...picked, fromEvent: active.name }; // shallow copy — never mutate the shared COUNTRIES/HISTORICAL_FLAGS entry
+      }
     }
   }
   const weights = data.flagRarity;
@@ -3671,17 +3715,22 @@ async function spawnFlag(guild, channelId, forcedCountry, forcedSpecial) {
   const country = forcedCountry || pickRandomCountry();
   const special = forcedSpecial ?? Math.random() < 0.02;
   const tipLine = data.flagConfig.tips ? 'Type the **country name** here, or hit **Catch** below, to catch it!' : 'Type its name, or hit **Catch**, to catch it!';
-  const embed = new EmbedBuilder().setTitle('🌍 A wild flag appeared!').setDescription(tipLine).setColor(0x2ecc71).setImage('attachment://flag.png');
+  let eventLine = '';
+  if (country.fromEvent) {
+    const tmpl = data.flagEvents[country.fromEvent];
+    eventLine = `\n📅 Part of the **${country.fromEvent}** event — worth more!${tmpl?.flavor ? ` _${tmpl.flavor}_` : ''}`;
+  }
+  const embed = new EmbedBuilder().setTitle('🌍 A wild flag appeared!').setDescription(tipLine + eventLine).setColor(0x2ecc71).setImage('attachment://flag.png');
   let files = [];
   const pixelated = await renderPixelatedFlag(country.code);
   if (pixelated) {
     files = [new AttachmentBuilder(pixelated, { name: 'flag.png' })];
   } else {
-    embed.setImage(flagImageUrl(country.code)).setDescription(`${tipLine}\n_(install @napi-rs/canvas for a blurred guessing image)_`);
+    embed.setImage(flagImageUrl(country.code)).setDescription(`${tipLine}\n_(install @napi-rs/canvas for a blurred guessing image)_${eventLine}`);
   }
   const msg = await channel.send({ embeds: [embed], files, components: [flagSpawnButtonsRow()] }).catch(() => null);
   if (!msg) return;
-  getFlagRuntime(guild.id).pending = { code: country.code, name: country.name, special, messageId: msg.id, channelId, spawnedAt: Date.now() };
+  getFlagRuntime(guild.id).pending = { code: country.code, name: country.name, special, fromEvent: country.fromEvent || null, messageId: msg.id, channelId, spawnedAt: Date.now() };
 }
 
 // Core catch logic, shared by both catch paths (typing the name in chat, or
@@ -3694,13 +3743,19 @@ async function finalizeCatch(guildId, user, pending) {
   runtime.pending = null;
   const uid = user.id;
   const list = (data.flagCollections[uid] ??= []);
-  const instance = { id: `f_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`, code: pending.code, name: pending.name, special: pending.special, caughtAt: Date.now(), favorite: false };
+  const instance = { id: `f_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`, code: pending.code, name: pending.name, special: pending.special, fromEvent: pending.fromEvent || null, caughtAt: Date.now(), favorite: false };
   list.push(instance);
   const newlyUnlocked = checkAchievements(uid);
   saveData(data);
+  const tier = rarityTierFor(instance.code);
+  const value = flagValue(instance);
+  const tmpl = instance.fromEvent ? data.flagEvents[instance.fromEvent] : null;
+  const lines = [pending.special ? 'A **shiny** catch — lucky!' : 'Added to their collection.'];
+  lines.push(`${tier.emoji} **${tier.name}** — worth **${value}**.`);
+  if (instance.fromEvent) lines.push(`📅 From the **${instance.fromEvent}** event!${tmpl?.flavor ? ` _${tmpl.flavor}_` : ''}`);
   const embed = new EmbedBuilder().setTitle(`${pending.special ? '✨ ' : ''}${user.username} caught ${pending.name}!`)
     .setThumbnail(flagImageUrl(pending.code)).setColor(pending.special ? 0xf1c40f : 0x3498db)
-    .setDescription(pending.special ? 'A **shiny** catch — lucky!' : 'Added to their collection.');
+    .setDescription(lines.join('\n'));
   return { embed, newlyUnlocked };
 }
 
@@ -4027,7 +4082,9 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
           '/flagsadmin event create/start/stop/list/history/delete\n' +
           '            (reusable, rare bonus-flag events — run them for\n' +
           '            as long as you want, or with no time limit at all)\n' +
-          '/flagsdex about/achievements (how it works + unlockables)\n' +
+          '/flagsdex about/achievements/rarities (how it works,\n' +
+          '            unlockables, and rarity tiers from rarest to most\n' +
+          '            common — rarer & shiny & event flags are worth more)\n' +
           '```',
       });
       return;
@@ -4711,10 +4768,14 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
         const list = data.flagCollections[interaction.user.id] || [];
         const inst = list.find((i) => i.id === flagId);
         if (!inst) { await interaction.reply({ content: "Couldn't find that flag in your collection.", ephemeral: true }); return; }
+        const tier = rarityTierFor(inst.code);
         const embed = new EmbedBuilder().setTitle(`${inst.special ? '✨ ' : ''}${inst.name}`).setColor(inst.special ? 0xf1c40f : 0x3498db)
           .setThumbnail(flagImageUrl(inst.code)).addFields(
+            { name: 'Rarity', value: `${tier.emoji} ${tier.name}`, inline: true },
+            { name: 'Worth', value: `${flagValue(inst)}`, inline: true },
             { name: 'Caught', value: `<t:${Math.floor(inst.caughtAt / 1000)}:R>`, inline: true },
             { name: 'Favorite', value: inst.favorite ? 'Yes ⭐' : 'No', inline: true },
+            { name: 'From event', value: inst.fromEvent ? `📅 ${inst.fromEvent}` : '—', inline: true },
             { name: 'ID', value: `#${inst.id.slice(-5)}`, inline: true },
           );
         await interaction.reply({ embeds: [embed], ephemeral: true });
@@ -4806,8 +4867,9 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
         const unique = new Set(list.map((i) => i.name));
         const totalCatchable = COUNTRIES.length;
         const pct = Math.round((unique.size / totalCatchable) * 100);
+        const totalWorth = list.reduce((sum, i) => sum + flagValue(i), 0);
         const embed = new EmbedBuilder().setTitle(`📊 ${targetUser.username}'s FlagsDex progress`).setColor(0x2ecc71)
-          .setDescription(`**${unique.size} / ${totalCatchable}** countries (${pct}%)\n${list.length} flags caught in total, ${list.filter((i) => i.special).length} shiny.`);
+          .setDescription(`**${unique.size} / ${totalCatchable}** countries (${pct}%)\n${list.length} flags caught in total, ${list.filter((i) => i.special).length} shiny, ${list.filter((i) => i.fromEvent).length} from events.\n💰 Total worth: **${totalWorth}**`);
         await interaction.reply({ embeds: [embed] });
         return;
       }
@@ -5065,12 +5127,13 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
           const evName = interaction.options.getString('name').trim();
           const flagsRaw = interaction.options.getString('flags');
           const chance = interaction.options.getInteger('chance') ?? 15;
+          const flavor = interaction.options.getString('flavor') || null;
           const requestedNames = flagsRaw.split(',').map((s) => s.trim()).filter(Boolean);
           const resolved = requestedNames.map((n) => findAnyFlagByName(n)).filter(Boolean);
           if (!resolved.length) { await interaction.reply({ content: "None of those matched a country or historical flag name — check the spelling.", ephemeral: true }); return; }
-          data.flagEvents[evName] = { names: resolved.map((c) => c.name), chance };
+          data.flagEvents[evName] = { names: resolved.map((c) => c.name), chance, flavor };
           saveData(data);
-          await interaction.reply({ content: `✅ Saved event **${evName}** with ${resolved.length} flag(s) (**${chance}%** chance to spawn one each time, while active). It's reusable — start it again anytime with \`/flagsadmin event start\`.` });
+          await interaction.reply({ content: `✅ Saved event **${evName}** with ${resolved.length} flag(s) (**${chance}%** chance to spawn one each time, while active)${flavor ? `\n_${flavor}_` : ''}. It's reusable — start it again anytime with \`/flagsadmin event start\`.` });
           return;
         }
         if (sub === 'start') {
@@ -5192,10 +5255,13 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
         if (idx === -1) { await interaction.reply({ content: `Couldn't find that flag in **${target.username}**'s collection.`, ephemeral: true, allowedMentions: { parse: [] } }); return; }
         if (sub === 'info') {
           const inst = list[idx];
+          const tier = rarityTierFor(inst.code);
           const embed = new EmbedBuilder().setTitle(`${inst.special ? '✨ ' : ''}${inst.name}`).setColor(inst.special ? 0xf1c40f : 0x3498db)
             .setThumbnail(flagImageUrl(inst.code)).addFields(
               { name: 'Owner', value: `<@${target.id}>`, inline: true },
+              { name: 'Rarity', value: `${tier.emoji} ${tier.name} (worth ${flagValue(inst)})`, inline: true },
               { name: 'Caught', value: `<t:${Math.floor(inst.caughtAt / 1000)}:R>`, inline: true },
+              { name: 'From event', value: inst.fromEvent ? `📅 ${inst.fromEvent}` : '—', inline: true },
               { name: 'ID', value: `#${inst.id.slice(-5)}`, inline: true },
             );
           await interaction.reply({ embeds: [embed], ephemeral: true, allowedMentions: { parse: [] } });
@@ -5252,7 +5318,8 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
         const weight = interaction.options.getInteger('weight');
         data.flagRarity[country.code] = weight;
         saveData(data);
-        await interaction.reply({ content: `✅ **${country.name}** spawn weight set to **${weight}** (default is 10).` });
+        const tier = rarityTierFor(country.code);
+        await interaction.reply({ content: `✅ **${country.name}** spawn weight set to **${weight}** (default is 10) — now ${tier.emoji} **${tier.name}**, worth **${tier.value}**. Lower weight = rarer = worth more.` });
         return;
       }
 
@@ -5312,6 +5379,24 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
         const lines = ACHIEVEMENTS.map((a) => `${unlocked.has(a.id) ? '✅' : '🔒'} ${a.emoji} **${a.name}** — ${a.desc}`);
         const embed = new EmbedBuilder().setTitle(`🏆 ${target.username}'s Achievements (${unlocked.size}/${ACHIEVEMENTS.length})`).setColor(0xf1c40f)
           .setDescription(lines.join('\n'));
+        await interaction.reply({ embeds: [embed] });
+        return;
+      }
+      if (sub === 'rarities') {
+        const groups = RARITY_TIERS.map((t) => ({ tier: t, names: [] }));
+        for (const c of COUNTRIES) {
+          const t = rarityTierFor(c.code);
+          const g = groups.find((x) => x.tier === t);
+          if (g) g.names.push(c.name);
+        }
+        const lines = [`🏺 **Mythic (Historical)** — worth **${HISTORICAL_TIER.value}**. ${HISTORICAL_FLAGS.length} flags, admin-only (never spawn naturally — see \`/flagsadmin spawn\`/\`give\`).`];
+        for (const g of groups) {
+          if (!g.names.length) continue;
+          const shown = g.names.slice(0, 12).join(', ');
+          lines.push(`${g.tier.emoji} **${g.tier.name}** — worth **${g.tier.value}**. ${g.names.length} flag(s): ${shown}${g.names.length > 12 ? `, +${g.names.length - 12} more` : ''}`);
+        }
+        const embed = new EmbedBuilder().setTitle('🌍 FlagsDex rarity tiers — rarest to most common').setColor(0x9b59b6)
+          .setDescription(`${lines.join('\n\n')}\n\n✨ Shiny triples a flag's worth, and catching one during an event doubles it again.`);
         await interaction.reply({ embeds: [embed] });
         return;
       }
