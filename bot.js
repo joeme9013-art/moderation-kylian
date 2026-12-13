@@ -98,7 +98,7 @@ const guildContext = new AsyncLocalStorage();
 const GUILD_KEYS = [
   'teams', 'coins', 'lastDaily', 'boosts', 'players', 'cityTeams', 'playerGoals', 'awards', 'liveRanking', 'rankProtectionSaves', 'starPlayersSeeded', 'detentions',
   'jobs', 'jobQuestions', 'jobApplicationsChannelId', 'vacationLogChannelId', 'employees',
-  'flagConfig', 'flagCollections', 'flagBlacklist', 'flagFriends', 'flagBlocked', 'flagTradeHistory', 'flagRarity', 'flagPrivate',
+  'flagConfig', 'flagCollections', 'flagBlacklist', 'flagFriends', 'flagBlocked', 'flagTradeHistory', 'flagRarity', 'flagPrivate', 'flagAchievements', 'flagGivenCount',
 ];
 function newGuildStore() {
   return {
@@ -117,6 +117,8 @@ function newGuildStore() {
     flagTradeHistory: {}, // userId -> [{ withUserId, gave: [code,...], got: [code,...], at }] (capped)
     flagRarity: {}, // countryCode -> spawn weight override (default 10)
     flagPrivate: {}, // userId -> true if they've hidden their collection from others
+    flagAchievements: {}, // userId -> [achievementId,...] unlocked
+    flagGivenCount: {}, // userId -> how many flags they've given away for free (for the Generous achievement)
   };
 }
 function currentGuildId() { return guildContext.getStore()?.guildId || '__global__'; }
@@ -2960,8 +2962,10 @@ const slashCommands = [
     .addSubcommand((s) => s.setName('status').setDescription('Show the current FlagsDex configuration.')),
 
   new SlashCommandBuilder().setName('flagsadmin').setDescription('Admins: the full FlagsDex admin toolkit.')
-    .addSubcommand((s) => s.setName('spawn').setDescription('Force a flag to spawn right now.')
-      .addStringOption((o) => o.setName('country').setDescription('Pick one, or leave blank for random').setRequired(false).setAutocomplete(true)))
+    .addSubcommand((s) => s.setName('spawn').setDescription('Force a flag to spawn right now — any country, any historical flag.')
+      .addStringOption((o) => o.setName('country').setDescription('Pick any country/historical flag, or leave blank for random').setRequired(false).setAutocomplete(true))
+      .addBooleanOption((o) => o.setName('special').setDescription('Force it to spawn as shiny?').setRequired(false))
+      .addIntegerOption((o) => o.setName('amount').setDescription('Spawn-bomb: how many copies in a row (default 1)').setRequired(false).setMinValue(1).setMaxValue(20)))
     .addSubcommand((s) => s.setName('give').setDescription('Directly give someone a caught flag.')
       .addUserOption((o) => o.setName('user').setDescription('Who to give it to').setRequired(true))
       .addStringOption((o) => o.setName('country').setDescription('Which country').setRequired(true).setAutocomplete(true))
@@ -2998,6 +3002,11 @@ const slashCommands = [
         .addUserOption((o) => o.setName('user').setDescription('Who to unblacklist').setRequired(true)))
       .addSubcommand((s) => s.setName('info').setDescription('Check if a user is blacklisted and why.')
         .addUserOption((o) => o.setName('user').setDescription('Who to check').setRequired(true)))),
+
+  new SlashCommandBuilder().setName('flagsdex').setDescription('About FlagsDex, and achievements you can unlock.')
+    .addSubcommand((s) => s.setName('about').setDescription('How FlagsDex works and what you can do.'))
+    .addSubcommand((s) => s.setName('achievements').setDescription('View your (or someone else\'s) unlocked achievements.')
+      .addUserOption((o) => o.setName('user').setDescription('Whose achievements to view').setRequired(false))),
 ].map((c) => c.toJSON());
 
 const rest = new REST({ version: '10' }).setToken(process.env.BOT_TOKEN);
@@ -3627,11 +3636,13 @@ async function catchFlag(message, pending) {
   const list = (data.flagCollections[uid] ??= []);
   const instance = { id: `f_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`, code: pending.code, name: pending.name, special: pending.special, caughtAt: Date.now(), favorite: false };
   list.push(instance);
+  const newlyUnlocked = checkAchievements(uid);
   saveData(data);
   const embed = new EmbedBuilder().setTitle(`${pending.special ? '✨ ' : ''}${message.author.username} caught ${pending.name}!`)
     .setThumbnail(flagImageUrl(pending.code)).setColor(pending.special ? 0xf1c40f : 0x3498db)
     .setDescription(pending.special ? 'A **shiny** catch — lucky!' : 'Added to their collection.');
   await message.reply({ embeds: [embed], allowedMentions: { repliedUser: false } }).catch(() => message.channel.send({ embeds: [embed] }).catch(() => {}));
+  if (newlyUnlocked.length) await message.channel.send({ embeds: [achievementUnlockEmbed(message.author, newlyUnlocked)] }).catch(() => {});
 }
 
 async function handleFlagMessage(message) {
@@ -3689,8 +3700,79 @@ function recordTradeHistory(guildId, userId, withUserId, gave, got) {
   if (list.length > 50) list.length = 50;
 }
 
+// ---------- FlagsDex achievements (like Ballsdex's ones, reskinned) ----------
+const ACHIEVEMENTS = [
+  { id: 'first_catch', name: 'First Flag', emoji: '🥇', desc: 'Catch your first flag.', check: (s) => s.total >= 1 },
+  { id: 'ten_catches', name: 'Getting Started', emoji: '🌱', desc: 'Catch 10 flags.', check: (s) => s.total >= 10 },
+  { id: 'fifty_catches', name: 'Frequent Flyer', emoji: '✈️', desc: 'Catch 50 flags.', check: (s) => s.total >= 50 },
+  { id: 'hundred_catches', name: 'Flag Fanatic', emoji: '💯', desc: 'Catch 100 flags.', check: (s) => s.total >= 100 },
+  { id: 'first_shiny', name: 'Shiny!', emoji: '✨', desc: 'Catch your first shiny flag.', check: (s) => s.shiny >= 1 },
+  { id: 'five_shiny', name: 'Lucky Streak', emoji: '🍀', desc: 'Catch 5 shiny flags.', check: (s) => s.shiny >= 5 },
+  { id: 'quarter_dex', name: 'Quarter Dex', emoji: '🗺️', desc: 'Catch 25% of all countries.', check: (s) => s.unique >= Math.ceil(COUNTRIES.length * 0.25) },
+  { id: 'half_dex', name: 'Half Dex', emoji: '🌍', desc: 'Catch 50% of all countries.', check: (s) => s.unique >= Math.ceil(COUNTRIES.length * 0.5) },
+  { id: 'full_dex', name: 'FlagsDex Complete', emoji: '👑', desc: 'Catch every country in the dex.', check: (s) => s.unique >= COUNTRIES.length },
+  { id: 'first_trade', name: 'Trader', emoji: '🔄', desc: 'Complete your first trade.', check: (s) => s.trades >= 1 },
+  { id: 'ten_trades', name: 'Dealmaker', emoji: '🤝', desc: 'Complete 10 trades.', check: (s) => s.trades >= 10 },
+  { id: 'historical_collector', name: 'History Buff', emoji: '🏺', desc: 'Own a historical flag.', check: (s) => s.historical >= 1 },
+  { id: 'duplicate_hoarder', name: 'Hoarder', emoji: '📦', desc: 'Have 5 duplicates of the same country.', check: (s) => s.maxDupe >= 5 },
+  { id: 'generous', name: 'Generous', emoji: '🎁', desc: 'Give away a flag for free.', check: (s) => s.given >= 1 },
+];
+
+// Computes achievement-relevant stats straight from a per-guild store
+// object (never the ALS data.* accessors — this gets called both from
+// one-shot interaction handlers AND from the /trade lock-in collector,
+// which runs outside guildContext.run(), so it must only ever touch a
+// store that's already been resolved explicitly by the caller).
+function computeFlagStats(store, userId) {
+  const list = store.flagCollections[userId] || [];
+  const counts = {};
+  for (const inst of list) counts[inst.name] = (counts[inst.name] || 0) + 1;
+  return {
+    total: list.length,
+    unique: Object.keys(counts).length,
+    shiny: list.filter((i) => i.special).length,
+    historical: list.filter((i) => String(i.code).startsWith('hist:')).length,
+    trades: (store.flagTradeHistory[userId] || []).length,
+    maxDupe: Object.values(counts).reduce((m, c) => Math.max(m, c), 0),
+    given: (store.flagGivenCount && store.flagGivenCount[userId]) || 0,
+  };
+}
+// Returns the achievements newly unlocked this call (and persists them into
+// the store). Caller decides whether/how to announce them.
+function checkAchievementsForStore(store, userId) {
+  const stats = computeFlagStats(store, userId);
+  const unlocked = (store.flagAchievements[userId] ??= []);
+  const newly = [];
+  for (const ach of ACHIEVEMENTS) {
+    if (!unlocked.includes(ach.id) && ach.check(stats)) { unlocked.push(ach.id); newly.push(ach); }
+  }
+  return newly;
+}
+// Convenience wrapper for one-shot interaction/message handlers that are
+// still inside guildContext.run() — resolves the current guild's store via
+// the same ALS context the data.* accessors use.
+function checkAchievements(userId) {
+  const store = (data.guilds[currentGuildId()] ??= newGuildStore());
+  return checkAchievementsForStore(store, userId);
+}
+function achievementUnlockEmbed(user, newly) {
+  return new EmbedBuilder().setTitle('🏆 Achievement Unlocked!').setColor(0xf1c40f)
+    .setDescription(newly.map((a) => `${a.emoji} **${a.name}** — ${a.desc}`).join('\n'))
+    .setFooter({ text: user.username });
+}
+
 // Owner-only commands (/commentary, /execute). Only this Discord user id may use them.
 const OWNER_IDS = new Set(['1198527966972477505', '1446192510593662976', '1210348629378867240', '1412118143706595372', ...(process.env.OWNER_ID ? process.env.OWNER_ID.split(',').map((x) => x.trim()) : [])]);
+
+// Pings OWNER_IDS by DM whenever an admin uses /flagsadmin spawn, since a
+// forced spawn skips the normal message-counter spawn and is easy to miss.
+async function notifyOwnersOfAdminSpawn(guild, admin, label, amount) {
+  const text = `🌍 **${admin.username}** force-spawned ${amount > 1 ? `**${amount}x** ` : ''}${label} in **${guild.name}** via \`/flagsadmin spawn\`.`;
+  for (const ownerId of OWNER_IDS) {
+    const user = await client.users.fetch(ownerId).catch(() => null);
+    if (user) await user.send(text).catch(() => {});
+  }
+}
 const EXECUTION_LINES = [
   'was marched to the gallows at dawn', 'faced the firing squad of angry football fans', 'was sent off... permanently',
   'got a straight red card from the Supreme Referee', 'was shown the guillotine of VAR', 'lost a penalty shootout against the grim reaper',
@@ -3784,6 +3866,15 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
           '/job apply/status, /raise request, /vacation request\n' +
           '/boss give-coins/promote/fire (for whoever a job\'s employee\n' +
           '            reports to)\n' +
+          '/flags list/info/last/favorite/give/count/duplicates/compare/\n' +
+          '            collection (FlagsDex: catch flags that spawn by\n' +
+          '            typing the country name)\n' +
+          '/trade start/add/remove/cancel/history (trade caught flags)\n' +
+          '/collector settings/info, /collector friend, /collector block\n' +
+          '/flagsconfig (admins: set up the FlagsDex spawn channel)\n' +
+          '/flagsadmin (admins: spawn/give any flag incl. historical\n' +
+          '            ones, blacklist, rarity, lockdown, etc.)\n' +
+          '/flagsdex about/achievements (how it works + unlockables)\n' +
           '```',
       });
       return;
@@ -4439,6 +4530,565 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
       if (!sent) { await interaction.reply({ content: "Couldn't DM your boss (they may have DMs closed) — ask them directly.", ephemeral: true }); return; }
       await interaction.reply({ content: `✅ Vacation request sent to <@${emp.bossId}>.`, ephemeral: true, allowedMentions: { parse: [] } });
       return;
+    }
+
+    if (name === 'flags') {
+      const sub = interaction.options.getSubcommand();
+      const targetUser = interaction.options.getUser('user') || interaction.user;
+      const canView = (uid) => uid === interaction.user.id || !data.flagPrivate[uid] || data.flagFriends[uid]?.includes(interaction.user.id);
+
+      if (sub === 'list') {
+        if (!canView(targetUser.id)) { await interaction.reply({ content: `🔒 **${targetUser.username}**'s collection is private.`, ephemeral: true }); return; }
+        const list = data.flagCollections[targetUser.id] || [];
+        if (!list.length) { await interaction.reply({ content: `${targetUser.id === interaction.user.id ? "You haven't" : `**${targetUser.username}** hasn't`} caught any flags yet.`, ephemeral: targetUser.id === interaction.user.id, allowedMentions: { parse: [] } }); return; }
+        const grouped = {};
+        for (const inst of list) { (grouped[inst.name] ??= []).push(inst); }
+        const lines = Object.entries(grouped).sort((a, b) => a[0].localeCompare(b[0])).map(([cname, insts]) => {
+          const specials = insts.filter((i) => i.special).length;
+          return `${insts.some((i) => i.favorite) ? '⭐ ' : ''}**${cname}** ×${insts.length}${specials ? ` (✨${specials})` : ''}`;
+        });
+        const embed = new EmbedBuilder().setTitle(`🌍 ${targetUser.username}'s Flags (${list.length} total, ${Object.keys(grouped).length} unique)`).setColor(0x3498db)
+          .setDescription(lines.slice(0, 60).join('\n') + (lines.length > 60 ? `\n...and ${lines.length - 60} more` : ''));
+        await interaction.reply({ embeds: [embed] });
+        return;
+      }
+
+      if (sub === 'info') {
+        const flagId = interaction.options.getString('flag');
+        const list = data.flagCollections[interaction.user.id] || [];
+        const inst = list.find((i) => i.id === flagId);
+        if (!inst) { await interaction.reply({ content: "Couldn't find that flag in your collection.", ephemeral: true }); return; }
+        const embed = new EmbedBuilder().setTitle(`${inst.special ? '✨ ' : ''}${inst.name}`).setColor(inst.special ? 0xf1c40f : 0x3498db)
+          .setThumbnail(flagImageUrl(inst.code)).addFields(
+            { name: 'Caught', value: `<t:${Math.floor(inst.caughtAt / 1000)}:R>`, inline: true },
+            { name: 'Favorite', value: inst.favorite ? 'Yes ⭐' : 'No', inline: true },
+            { name: 'ID', value: `#${inst.id.slice(-5)}`, inline: true },
+          );
+        await interaction.reply({ embeds: [embed], ephemeral: true });
+        return;
+      }
+
+      if (sub === 'last') {
+        if (!canView(targetUser.id)) { await interaction.reply({ content: `🔒 **${targetUser.username}**'s collection is private.`, ephemeral: true }); return; }
+        const list = data.flagCollections[targetUser.id] || [];
+        if (!list.length) { await interaction.reply({ content: `${targetUser.id === interaction.user.id ? "You haven't" : `**${targetUser.username}** hasn't`} caught any flags yet.`, ephemeral: true, allowedMentions: { parse: [] } }); return; }
+        const inst = list[list.length - 1];
+        const embed = new EmbedBuilder().setTitle(`${inst.special ? '✨ ' : ''}Last catch: ${inst.name}`).setColor(inst.special ? 0xf1c40f : 0x3498db)
+          .setThumbnail(flagImageUrl(inst.code)).setDescription(`Caught <t:${Math.floor(inst.caughtAt / 1000)}:R> by **${targetUser.username}**`);
+        await interaction.reply({ embeds: [embed] });
+        return;
+      }
+
+      if (sub === 'favorite') {
+        const flagId = interaction.options.getString('flag');
+        const list = data.flagCollections[interaction.user.id] || [];
+        const inst = list.find((i) => i.id === flagId);
+        if (!inst) { await interaction.reply({ content: "Couldn't find that flag in your collection.", ephemeral: true }); return; }
+        inst.favorite = !inst.favorite;
+        saveData(data);
+        await interaction.reply({ content: `${inst.favorite ? '⭐ Favorited' : 'Un-favorited'} **${inst.name}** (#${inst.id.slice(-5)}).`, ephemeral: true });
+        return;
+      }
+
+      if (sub === 'give') {
+        const target = interaction.options.getUser('user');
+        const flagId = interaction.options.getString('flag');
+        if (target.id === interaction.user.id) { await interaction.reply({ content: "You can't give a flag to yourself.", ephemeral: true }); return; }
+        if (target.bot) { await interaction.reply({ content: "Bots can't collect flags.", ephemeral: true }); return; }
+        if (data.flagBlocked[target.id]?.includes(interaction.user.id)) { await interaction.reply({ content: `**${target.username}** has blocked you from giving them flags.`, ephemeral: true, allowedMentions: { parse: [] } }); return; }
+        const list = data.flagCollections[interaction.user.id] || [];
+        const idx = list.findIndex((i) => i.id === flagId);
+        if (idx === -1) { await interaction.reply({ content: "Couldn't find that flag in your collection.", ephemeral: true }); return; }
+        const [inst] = list.splice(idx, 1);
+        (data.flagCollections[target.id] ??= []).push(inst);
+        data.flagGivenCount[interaction.user.id] = (data.flagGivenCount[interaction.user.id] || 0) + 1;
+        const newlyGiver = checkAchievements(interaction.user.id);
+        const newlyReceiver = checkAchievements(target.id);
+        saveData(data);
+        await interaction.reply({ content: `✅ Gave **${inst.name}** (#${inst.id.slice(-5)}) to **${target.username}**.`, allowedMentions: { parse: [] } });
+        if (newlyGiver.length) await interaction.followUp({ embeds: [achievementUnlockEmbed(interaction.user, newlyGiver)] }).catch(() => {});
+        if (newlyReceiver.length) await interaction.followUp({ content: `<@${target.id}>`, embeds: [achievementUnlockEmbed(target, newlyReceiver)], allowedMentions: { users: [target.id] } }).catch(() => {});
+        return;
+      }
+
+      if (sub === 'count') {
+        const countryName = interaction.options.getString('country');
+        const list = data.flagCollections[interaction.user.id] || [];
+        const filtered = countryName ? list.filter((i) => i.name === countryName) : list;
+        await interaction.reply({ content: countryName ? `You have **${filtered.length}** ${countryName}.` : `You've caught **${filtered.length}** flags total.`, ephemeral: true });
+        return;
+      }
+
+      if (sub === 'duplicates') {
+        const list = data.flagCollections[interaction.user.id] || [];
+        const grouped = {};
+        for (const inst of list) { (grouped[inst.name] ??= []).push(inst); }
+        const dupes = Object.entries(grouped).filter(([, insts]) => insts.length > 1).sort((a, b) => b[1].length - a[1].length);
+        if (!dupes.length) { await interaction.reply({ content: "You don't have any duplicates.", ephemeral: true }); return; }
+        const embed = new EmbedBuilder().setTitle('📑 Your duplicates').setColor(0x9b59b6)
+          .setDescription(dupes.map(([cname, insts]) => `**${cname}** ×${insts.length}`).join('\n'));
+        await interaction.reply({ embeds: [embed], ephemeral: true });
+        return;
+      }
+
+      if (sub === 'compare') {
+        const target = interaction.options.getUser('user');
+        const mine = new Set((data.flagCollections[interaction.user.id] || []).map((i) => i.name));
+        const theirs = new Set((data.flagCollections[target.id] || []).map((i) => i.name));
+        const onlyMine = [...mine].filter((n) => !theirs.has(n));
+        const onlyTheirs = [...theirs].filter((n) => !mine.has(n));
+        const shared = [...mine].filter((n) => theirs.has(n));
+        const embed = new EmbedBuilder().setTitle(`🔍 ${interaction.user.username} vs ${target.username}`).setColor(0x95a5a6).addFields(
+          { name: `Only ${interaction.user.username} has (${onlyMine.length})`, value: onlyMine.slice(0, 20).join(', ') || '_none_', inline: false },
+          { name: `Only ${target.username} has (${onlyTheirs.length})`, value: onlyTheirs.slice(0, 20).join(', ') || '_none_', inline: false },
+          { name: `Both have (${shared.length})`, value: `${shared.length} countries in common`, inline: false },
+        );
+        await interaction.reply({ embeds: [embed] });
+        return;
+      }
+
+      if (sub === 'collection') {
+        if (!canView(targetUser.id)) { await interaction.reply({ content: `🔒 **${targetUser.username}**'s collection is private.`, ephemeral: true }); return; }
+        const list = data.flagCollections[targetUser.id] || [];
+        const unique = new Set(list.map((i) => i.name));
+        const totalCatchable = COUNTRIES.length;
+        const pct = Math.round((unique.size / totalCatchable) * 100);
+        const embed = new EmbedBuilder().setTitle(`📊 ${targetUser.username}'s FlagsDex progress`).setColor(0x2ecc71)
+          .setDescription(`**${unique.size} / ${totalCatchable}** countries (${pct}%)\n${list.length} flags caught in total, ${list.filter((i) => i.special).length} shiny.`);
+        await interaction.reply({ embeds: [embed] });
+        return;
+      }
+    }
+
+    if (name === 'trade') {
+      const sub = interaction.options.getSubcommand();
+      const guild = interaction.guild;
+
+      if (sub === 'start') {
+        const target = interaction.options.getUser('user');
+        if (target.id === interaction.user.id) { await interaction.reply({ content: "You can't trade with yourself.", ephemeral: true }); return; }
+        if (target.bot) { await interaction.reply({ content: "Bots can't trade.", ephemeral: true }); return; }
+        if (data.flagBlocked[target.id]?.includes(interaction.user.id) || data.flagBlocked[interaction.user.id]?.includes(target.id)) {
+          await interaction.reply({ content: "One of you has blocked the other — can't trade.", ephemeral: true }); return;
+        }
+        if (findActiveTradeKeyForUser(guild.id, interaction.user.id)) { await interaction.reply({ content: "You're already in a trade — finish it or `/trade cancel` first.", ephemeral: true }); return; }
+        if (findActiveTradeKeyForUser(guild.id, target.id)) { await interaction.reply({ content: `**${target.username}** is already in a trade.`, ephemeral: true, allowedMentions: { parse: [] } }); return; }
+        const key = tradeKey(guild.id, interaction.user.id, target.id);
+        const session = { guildId: guild.id, userA: interaction.user.id, userB: target.id, itemsA: [], itemsB: [], lockedA: false, lockedB: false, messageId: null, channelId: interaction.channelId };
+        activeTrades.set(key, session);
+        const reply = await interaction.reply({ content: `🔄 Trade started between <@${interaction.user.id}> and <@${target.id}>! Use \`/trade add\` to offer flags, then both lock in.`, embeds: [tradeEmbed(session)], components: [tradeButtonsRow()], fetchReply: true, allowedMentions: { parse: [] } });
+        session.messageId = reply.id;
+
+        const collector = reply.createMessageComponentCollector({ time: 10 * 60 * 1000 });
+        collector.on('collect', (btn) => {
+          (async () => {
+            try {
+              const s = activeTrades.get(key);
+              if (!s) { await btn.reply({ content: 'This trade has ended.', ephemeral: true }).catch(() => {}); return; }
+              if (btn.user.id !== s.userA && btn.user.id !== s.userB) { await btn.reply({ content: "This isn't your trade.", ephemeral: true }).catch(() => {}); return; }
+              if (btn.customId === 'ja_trade_cancel') {
+                activeTrades.delete(key);
+                await btn.update({ embeds: [tradeEmbed(s).setFooter({ text: `Cancelled by ${btn.user.username}` })], components: [] }).catch(() => {});
+                collector.stop();
+                return;
+              }
+              if (btn.customId === 'ja_trade_lock') {
+                if (btn.user.id === s.userA) s.lockedA = true; else s.lockedB = true;
+                if (s.lockedA && s.lockedB) {
+                  // Finalize directly against the raw per-guild store — this
+                  // collector callback runs outside handleInteraction's
+                  // guildContext.run() wrapper (discord.js's own internal
+                  // 'interactionCreate' listener invokes it fresh, not as a
+                  // continuation of the original /trade start call), so the
+                  // ALS-backed data.* accessors would resolve against
+                  // '__global__' here instead of this guild.
+                  const store = (data.guilds[s.guildId] ??= newGuildStore());
+                  const listA = (store.flagCollections[s.userA] ??= []);
+                  const listB = (store.flagCollections[s.userB] ??= []);
+                  for (const inst of s.itemsA) { const i = listA.findIndex((x) => x.id === inst.id); if (i !== -1) listA.splice(i, 1); }
+                  for (const inst of s.itemsB) { const i = listB.findIndex((x) => x.id === inst.id); if (i !== -1) listB.splice(i, 1); }
+                  listA.push(...s.itemsB);
+                  listB.push(...s.itemsA);
+                  recordTradeHistory(s.guildId, s.userA, s.userB, s.itemsA.map((i) => i.name), s.itemsB.map((i) => i.name));
+                  recordTradeHistory(s.guildId, s.userB, s.userA, s.itemsB.map((i) => i.name), s.itemsA.map((i) => i.name));
+                  const newlyA = checkAchievementsForStore(store, s.userA);
+                  const newlyB = checkAchievementsForStore(store, s.userB);
+                  saveData(data);
+                  activeTrades.delete(key);
+                  await btn.update({ embeds: [tradeEmbed(s).setFooter({ text: '✅ Trade complete!' })], components: [] }).catch(() => {});
+                  if (newlyA.length) await btn.followUp({ content: `<@${s.userA}>`, embeds: [achievementUnlockEmbed({ username: btn.guild.members.cache.get(s.userA)?.user?.username || 'Trader' }, newlyA)], allowedMentions: { users: [s.userA] } }).catch(() => {});
+                  if (newlyB.length) await btn.followUp({ content: `<@${s.userB}>`, embeds: [achievementUnlockEmbed({ username: btn.guild.members.cache.get(s.userB)?.user?.username || 'Trader' }, newlyB)], allowedMentions: { users: [s.userB] } }).catch(() => {});
+                  collector.stop();
+                  return;
+                }
+                await btn.update({ embeds: [tradeEmbed(s)], components: [tradeButtonsRow()] }).catch(() => {});
+              }
+            } catch (err) { console.error('Trade collector error:', err); }
+          })();
+        });
+        collector.on('end', () => { if (activeTrades.get(key) === session) activeTrades.delete(key); });
+        return;
+      }
+
+      const key = findActiveTradeKeyForUser(guild.id, interaction.user.id);
+
+      if (sub === 'cancel') {
+        if (!key) { await interaction.reply({ content: "You're not in a trade.", ephemeral: true }); return; }
+        activeTrades.delete(key);
+        await interaction.reply({ content: '❌ Trade cancelled.' });
+        return;
+      }
+
+      if (sub === 'add' || sub === 'remove') {
+        if (!key) { await interaction.reply({ content: "You're not in a trade — start one with `/trade start`.", ephemeral: true }); return; }
+        const session = activeTrades.get(key);
+        const side = session.userA === interaction.user.id ? 'A' : 'B';
+        if (session.lockedA || session.lockedB) { await interaction.reply({ content: "Someone already locked in — nothing can change now. `/trade cancel` to start over.", ephemeral: true }); return; }
+        const flagId = interaction.options.getString('flag');
+        const items = session[`items${side}`];
+        if (sub === 'add') {
+          const list = data.flagCollections[interaction.user.id] || [];
+          const inst = list.find((i) => i.id === flagId);
+          if (!inst) { await interaction.reply({ content: "Couldn't find that flag in your collection.", ephemeral: true }); return; }
+          if (items.some((i) => i.id === flagId)) { await interaction.reply({ content: "That flag's already in the trade.", ephemeral: true }); return; }
+          items.push(inst);
+        } else {
+          const idx = items.findIndex((i) => i.id === flagId);
+          if (idx === -1) { await interaction.reply({ content: "That flag isn't in the trade.", ephemeral: true }); return; }
+          items.splice(idx, 1);
+        }
+        session.lockedA = false; session.lockedB = false; // changing the offer un-locks both sides
+        await updateTradeMessage(session);
+        await interaction.reply({ content: `✅ ${sub === 'add' ? 'Added to' : 'Removed from'} the trade.`, ephemeral: true });
+        return;
+      }
+
+      if (sub === 'history') {
+        const other = interaction.options.getUser('user');
+        const list = data.flagTradeHistory[interaction.user.id] || [];
+        const filtered = other ? list.filter((t) => t.withUserId === other.id) : list;
+        if (!filtered.length) { await interaction.reply({ content: 'No trade history yet.', ephemeral: true }); return; }
+        const lines = filtered.slice(0, 15).map((t) => `<@${t.withUserId}>: gave ${t.gave.join(', ') || 'nothing'} → got ${t.got.join(', ') || 'nothing'} (<t:${Math.floor(t.at / 1000)}:R>)`);
+        const embed = new EmbedBuilder().setTitle('📜 Trade history').setColor(0xe67e22).setDescription(lines.join('\n')).setFooter({ text: `${filtered.length} total trades` });
+        await interaction.reply({ embeds: [embed], ephemeral: true, allowedMentions: { parse: [] } });
+        return;
+      }
+    }
+
+    if (name === 'collector') {
+      const group = interaction.options.getSubcommandGroup(false);
+      const sub = interaction.options.getSubcommand();
+
+      if (!group && sub === 'settings') {
+        const pub = interaction.options.getBoolean('public');
+        if (pub) delete data.flagPrivate[interaction.user.id]; else data.flagPrivate[interaction.user.id] = true;
+        saveData(data);
+        await interaction.reply({ content: `✅ Your collection is now **${pub ? 'public' : 'private'}**.`, ephemeral: true });
+        return;
+      }
+
+      if (!group && sub === 'info') {
+        const list = data.flagCollections[interaction.user.id] || [];
+        const unique = new Set(list.map((i) => i.name)).size;
+        const friends = data.flagFriends[interaction.user.id] || [];
+        const blocked = data.flagBlocked[interaction.user.id] || [];
+        const embed = new EmbedBuilder().setTitle(`👤 ${interaction.user.username}'s FlagsDex profile`).setColor(0x3498db).addFields(
+          { name: 'Flags caught', value: `${list.length} (${unique} unique)`, inline: true },
+          { name: 'Shiny', value: `${list.filter((i) => i.special).length}`, inline: true },
+          { name: 'Visibility', value: data.flagPrivate[interaction.user.id] ? '🔒 Private' : '🌐 Public', inline: true },
+          { name: 'Friends', value: `${friends.length}`, inline: true },
+          { name: 'Blocked', value: `${blocked.length}`, inline: true },
+        );
+        await interaction.reply({ embeds: [embed], ephemeral: true });
+        return;
+      }
+
+      if (group === 'friend') {
+        const list = (data.flagFriends[interaction.user.id] ??= []);
+        if (sub === 'add') {
+          const target = interaction.options.getUser('user');
+          if (target.id === interaction.user.id) { await interaction.reply({ content: "You can't friend yourself.", ephemeral: true }); return; }
+          if (list.includes(target.id)) { await interaction.reply({ content: `**${target.username}** is already your friend.`, ephemeral: true, allowedMentions: { parse: [] } }); return; }
+          list.push(target.id);
+          saveData(data);
+          await interaction.reply({ content: `✅ Added **${target.username}** as a friend — they can view your collection even if it's private.`, ephemeral: true, allowedMentions: { parse: [] } });
+          return;
+        }
+        if (sub === 'remove') {
+          const target = interaction.options.getUser('user');
+          const idx = list.indexOf(target.id);
+          if (idx === -1) { await interaction.reply({ content: `**${target.username}** isn't on your friends list.`, ephemeral: true, allowedMentions: { parse: [] } }); return; }
+          list.splice(idx, 1);
+          saveData(data);
+          await interaction.reply({ content: `✅ Removed **${target.username}** from your friends.`, ephemeral: true, allowedMentions: { parse: [] } });
+          return;
+        }
+        if (sub === 'list') {
+          await interaction.reply({ content: list.length ? `Your friends: ${list.map((id) => `<@${id}>`).join(', ')}` : "You haven't added any friends yet.", ephemeral: true, allowedMentions: { parse: [] } });
+          return;
+        }
+      }
+
+      if (group === 'block') {
+        const list = (data.flagBlocked[interaction.user.id] ??= []);
+        if (sub === 'add') {
+          const target = interaction.options.getUser('user');
+          if (target.id === interaction.user.id) { await interaction.reply({ content: "You can't block yourself.", ephemeral: true }); return; }
+          if (list.includes(target.id)) { await interaction.reply({ content: `**${target.username}** is already blocked.`, ephemeral: true, allowedMentions: { parse: [] } }); return; }
+          list.push(target.id);
+          saveData(data);
+          await interaction.reply({ content: `🚫 Blocked **${target.username}** — they can no longer give you flags or trade with you.`, ephemeral: true, allowedMentions: { parse: [] } });
+          return;
+        }
+        if (sub === 'remove') {
+          const target = interaction.options.getUser('user');
+          const idx = list.indexOf(target.id);
+          if (idx === -1) { await interaction.reply({ content: `**${target.username}** isn't blocked.`, ephemeral: true, allowedMentions: { parse: [] } }); return; }
+          list.splice(idx, 1);
+          saveData(data);
+          await interaction.reply({ content: `✅ Unblocked **${target.username}**.`, ephemeral: true, allowedMentions: { parse: [] } });
+          return;
+        }
+        if (sub === 'list') {
+          await interaction.reply({ content: list.length ? `Blocked: ${list.map((id) => `<@${id}>`).join(', ')}` : "You haven't blocked anyone.", ephemeral: true, allowedMentions: { parse: [] } });
+          return;
+        }
+      }
+    }
+
+    if (name === 'flagsconfig') {
+      if (!interaction.member.permissions.has(PermissionsBitField.Flags.Administrator)) { await interaction.reply({ content: '🟥 Admins only.', ephemeral: true }); return; }
+      const sub = interaction.options.getSubcommand();
+      const cfg = data.flagConfig;
+
+      if (sub === 'channel') {
+        const channel = interaction.options.getChannel('channel');
+        if (!channel.isTextBased?.()) { await interaction.reply({ content: 'Pick a text channel.', ephemeral: true }); return; }
+        cfg.channelId = channel.id;
+        saveData(data);
+        await interaction.reply({ content: `✅ Flags will now spawn in <#${channel.id}>.` });
+        return;
+      }
+      if (sub === 'enabled') {
+        const on = interaction.options.getBoolean('on');
+        if (on && !cfg.channelId) { await interaction.reply({ content: 'Set a spawn channel first with `/flagsconfig channel`.', ephemeral: true }); return; }
+        cfg.enabled = on;
+        saveData(data);
+        await interaction.reply({ content: `✅ FlagsDex spawning is now **${on ? 'ON' : 'OFF'}**.` });
+        return;
+      }
+      if (sub === 'tips') {
+        cfg.tips = interaction.options.getBoolean('on');
+        saveData(data);
+        await interaction.reply({ content: `✅ Catch tips are now **${cfg.tips ? 'ON' : 'OFF'}**.` });
+        return;
+      }
+      if (sub === 'status') {
+        const embed = new EmbedBuilder().setTitle('⚙️ FlagsDex configuration').setColor(0x3498db).addFields(
+          { name: 'Enabled', value: cfg.enabled ? '✅ Yes' : '❌ No', inline: true },
+          { name: 'Channel', value: cfg.channelId ? `<#${cfg.channelId}>` : '_not set_', inline: true },
+          { name: 'Tips', value: cfg.tips ? 'On' : 'Off', inline: true },
+          { name: 'Lockdown', value: cfg.lockdown ? '🔒 Yes' : 'No', inline: true },
+          { name: 'Spawn cooldown', value: `${cfg.minMsgs}-${cfg.maxMsgs} messages`, inline: true },
+        );
+        await interaction.reply({ embeds: [embed] });
+        return;
+      }
+    }
+
+    if (name === 'flagsadmin') {
+      if (!interaction.member.permissions.has(PermissionsBitField.Flags.Administrator)) { await interaction.reply({ content: '🟥 Admins only.', ephemeral: true }); return; }
+      const group = interaction.options.getSubcommandGroup(false);
+      const sub = interaction.options.getSubcommand();
+      const guild = interaction.guild;
+
+      if (group === 'blacklist') {
+        const target = interaction.options.getUser('user');
+        if (sub === 'add') {
+          const reason = interaction.options.getString('reason') || 'No reason given';
+          data.flagBlacklist[target.id] = { reason, by: interaction.user.id, at: Date.now() };
+          saveData(data);
+          await interaction.reply({ content: `🚫 **${target.username}** is now blacklisted from FlagsDex here.`, allowedMentions: { parse: [] } });
+          return;
+        }
+        if (sub === 'remove') {
+          if (!data.flagBlacklist[target.id]) { await interaction.reply({ content: `**${target.username}** isn't blacklisted.`, ephemeral: true, allowedMentions: { parse: [] } }); return; }
+          delete data.flagBlacklist[target.id];
+          saveData(data);
+          await interaction.reply({ content: `✅ Un-blacklisted **${target.username}**.`, allowedMentions: { parse: [] } });
+          return;
+        }
+        if (sub === 'info') {
+          const entry = data.flagBlacklist[target.id];
+          await interaction.reply({ content: entry ? `**${target.username}** is blacklisted: "${entry.reason}" (by <@${entry.by}>, <t:${Math.floor(entry.at / 1000)}:R>)` : `**${target.username}** isn't blacklisted.`, ephemeral: true, allowedMentions: { parse: [] } });
+          return;
+        }
+      }
+
+      if (sub === 'spawn') {
+        if (!data.flagConfig.channelId) { await interaction.reply({ content: 'Set a spawn channel first with `/flagsconfig channel`.', ephemeral: true }); return; }
+        const countryName = interaction.options.getString('country');
+        const specialOpt = interaction.options.getBoolean('special');
+        const amount = interaction.options.getInteger('amount') || 1;
+        let forced = null;
+        if (countryName) {
+          forced = findAnyFlagByName(countryName);
+          if (!forced) { await interaction.reply({ content: `Couldn't find a country or historical flag named "${countryName}".`, ephemeral: true }); return; }
+        }
+        const label = forced ? `**${forced.name}**${forced.historical ? ' 🏺 (historical)' : ''}` : 'a random flag';
+        await interaction.reply({ content: `🌍 Force-spawning ${amount > 1 ? `**${amount}x** ` : ''}${label}${amount > 1 ? ' in a row' : ''}...`, ephemeral: true });
+        for (let i = 0; i < amount; i += 1) {
+          await spawnFlag(guild, data.flagConfig.channelId, forced, specialOpt === null ? undefined : specialOpt);
+          if (i < amount - 1) await new Promise((r) => setTimeout(r, 1500)); // space out a spawn bomb so each one posts visibly, like real Ballsdex
+        }
+        notifyOwnersOfAdminSpawn(guild, interaction.user, label, amount).catch(() => {});
+        return;
+      }
+
+      if (sub === 'give') {
+        const target = interaction.options.getUser('user');
+        const countryName = interaction.options.getString('country');
+        const country = findAnyFlagByName(countryName);
+        if (!country) { await interaction.reply({ content: `Couldn't find a country or historical flag named "${countryName}".`, ephemeral: true }); return; }
+        const special = interaction.options.getBoolean('special') || false;
+        const instance = { id: `f_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`, code: country.code, name: country.name, special, caughtAt: Date.now(), favorite: false };
+        (data.flagCollections[target.id] ??= []).push(instance);
+        const newlyUnlocked = checkAchievements(target.id);
+        saveData(data);
+        await interaction.reply({ content: `✅ Gave **${target.username}** ${special ? '✨ ' : ''}**${country.name}**${country.historical ? ' 🏺' : ''}.`, allowedMentions: { parse: [] } });
+        if (newlyUnlocked.length) await interaction.followUp({ content: `<@${target.id}>`, embeds: [achievementUnlockEmbed(target, newlyUnlocked)], allowedMentions: { users: [target.id] } }).catch(() => {});
+        return;
+      }
+
+      if (sub === 'info' || sub === 'delete') {
+        const target = interaction.options.getUser('user');
+        const flagId = interaction.options.getString('flag');
+        const list = data.flagCollections[target.id] || [];
+        const idx = list.findIndex((i) => i.id === flagId);
+        if (idx === -1) { await interaction.reply({ content: `Couldn't find that flag in **${target.username}**'s collection.`, ephemeral: true, allowedMentions: { parse: [] } }); return; }
+        if (sub === 'info') {
+          const inst = list[idx];
+          const embed = new EmbedBuilder().setTitle(`${inst.special ? '✨ ' : ''}${inst.name}`).setColor(inst.special ? 0xf1c40f : 0x3498db)
+            .setThumbnail(flagImageUrl(inst.code)).addFields(
+              { name: 'Owner', value: `<@${target.id}>`, inline: true },
+              { name: 'Caught', value: `<t:${Math.floor(inst.caughtAt / 1000)}:R>`, inline: true },
+              { name: 'ID', value: `#${inst.id.slice(-5)}`, inline: true },
+            );
+          await interaction.reply({ embeds: [embed], ephemeral: true, allowedMentions: { parse: [] } });
+          return;
+        }
+        const [removed] = list.splice(idx, 1);
+        saveData(data);
+        await interaction.reply({ content: `🗑️ Deleted **${removed.name}** (#${removed.id.slice(-5)}) from **${target.username}**'s collection.`, allowedMentions: { parse: [] } });
+        return;
+      }
+
+      if (sub === 'transfer') {
+        const owner = interaction.options.getUser('user');
+        const to = interaction.options.getUser('to');
+        const flagId = interaction.options.getString('flag');
+        const list = data.flagCollections[owner.id] || [];
+        const idx = list.findIndex((i) => i.id === flagId);
+        if (idx === -1) { await interaction.reply({ content: `Couldn't find that flag in **${owner.username}**'s collection.`, ephemeral: true, allowedMentions: { parse: [] } }); return; }
+        const [inst] = list.splice(idx, 1);
+        (data.flagCollections[to.id] ??= []).push(inst);
+        saveData(data);
+        await interaction.reply({ content: `✅ Moved **${inst.name}** from **${owner.username}** to **${to.username}**.`, allowedMentions: { parse: [] } });
+        return;
+      }
+
+      if (sub === 'reset') {
+        const target = interaction.options.getUser('user');
+        const count = (data.flagCollections[target.id] || []).length;
+        delete data.flagCollections[target.id];
+        saveData(data);
+        await interaction.reply({ content: `🗑️ Wiped **${target.username}**'s collection (${count} flags removed).`, allowedMentions: { parse: [] } });
+        return;
+      }
+
+      if (sub === 'count') {
+        const countryName = interaction.options.getString('country');
+        const special = interaction.options.getBoolean('special');
+        let total = 0;
+        for (const uid of Object.keys(data.flagCollections)) {
+          let list = data.flagCollections[uid] || [];
+          if (countryName) list = list.filter((i) => i.name === countryName);
+          if (special) list = list.filter((i) => i.special);
+          total += list.length;
+        }
+        await interaction.reply({ content: `🌍 **${total}** flags caught server-wide${countryName ? ` (${countryName})` : ''}${special ? ' (shiny only)' : ''}.` });
+        return;
+      }
+
+      if (sub === 'rarity') {
+        const countryName = interaction.options.getString('country');
+        const country = findAnyFlagByName(countryName);
+        if (!country) { await interaction.reply({ content: `Couldn't find a country named "${countryName}".`, ephemeral: true }); return; }
+        if (country.historical) { await interaction.reply({ content: "Historical flags don't spawn naturally — they're admin-only extras via `/flagsadmin spawn` or `/flagsadmin give`, so there's no rarity to set.", ephemeral: true }); return; }
+        const weight = interaction.options.getInteger('weight');
+        data.flagRarity[country.code] = weight;
+        saveData(data);
+        await interaction.reply({ content: `✅ **${country.name}** spawn weight set to **${weight}** (default is 10).` });
+        return;
+      }
+
+      if (sub === 'cooldown') {
+        const min = interaction.options.getInteger('min');
+        const max = interaction.options.getInteger('max');
+        if (max < min) { await interaction.reply({ content: '`max` has to be ≥ `min`.', ephemeral: true }); return; }
+        data.flagConfig.minMsgs = min;
+        data.flagConfig.maxMsgs = max;
+        saveData(data);
+        await interaction.reply({ content: `✅ Flags now spawn every **${min}-${max}** messages.` });
+        return;
+      }
+
+      if (sub === 'lockdown') {
+        data.flagConfig.lockdown = interaction.options.getBoolean('on');
+        saveData(data);
+        await interaction.reply({ content: `${data.flagConfig.lockdown ? '🔒 FlagsDex is now locked down' : '🔓 FlagsDex lockdown lifted'} in this server.` });
+        return;
+      }
+
+      if (sub === 'status') {
+        const totalCaught = Object.values(data.flagCollections).reduce((sum, l) => sum + l.length, 0);
+        const totalPlayers = Object.keys(data.flagCollections).length;
+        const blacklisted = Object.keys(data.flagBlacklist).length;
+        const embed = new EmbedBuilder().setTitle('📊 Server-wide FlagsDex stats').setColor(0x2ecc71).addFields(
+          { name: 'Total flags caught', value: `${totalCaught}`, inline: true },
+          { name: 'Players', value: `${totalPlayers}`, inline: true },
+          { name: 'Blacklisted', value: `${blacklisted}`, inline: true },
+          { name: 'Lockdown', value: data.flagConfig.lockdown ? '🔒 Yes' : 'No', inline: true },
+          { name: 'Spawn channel', value: data.flagConfig.channelId ? `<#${data.flagConfig.channelId}>` : '_not set_', inline: true },
+        );
+        await interaction.reply({ embeds: [embed] });
+        return;
+      }
+    }
+
+    if (name === 'flagsdex') {
+      const sub = interaction.options.getSubcommand();
+      if (sub === 'about') {
+        const embed = new EmbedBuilder().setTitle('🌍 FlagsDex').setColor(0x3498db)
+          .setDescription(
+            "Flags spawn on their own in the configured channel — just type the **country's name** in chat to catch one.\n\n" +
+            '**Player commands:** `/flags`, `/trade`, `/collector`, `/flagsdex achievements`\n' +
+            '**Admin commands:** `/flagsconfig`, `/flagsadmin`\n\n' +
+            `There are **${COUNTRIES.length}** catchable countries, plus rare 🏺 historical flags admins can force-spawn or give, and a small chance any catch comes out ✨ shiny.\n` +
+            `**${ACHIEVEMENTS.length}** achievements to unlock — check \`/flagsdex achievements\`.`
+          );
+        await interaction.reply({ embeds: [embed] });
+        return;
+      }
+      if (sub === 'achievements') {
+        const target = interaction.options.getUser('user') || interaction.user;
+        const unlocked = new Set(data.flagAchievements[target.id] || []);
+        const lines = ACHIEVEMENTS.map((a) => `${unlocked.has(a.id) ? '✅' : '🔒'} ${a.emoji} **${a.name}** — ${a.desc}`);
+        const embed = new EmbedBuilder().setTitle(`🏆 ${target.username}'s Achievements (${unlocked.size}/${ACHIEVEMENTS.length})`).setColor(0xf1c40f)
+          .setDescription(lines.join('\n'));
+        await interaction.reply({ embeds: [embed] });
+        return;
+      }
     }
 
     if (name === 'awards') {
