@@ -2930,7 +2930,10 @@ const slashCommands = [
     .addSubcommand((s) => s.setName('compare').setDescription('Compare your collection with someone else\'s.')
       .addUserOption((o) => o.setName('user').setDescription('Who to compare with').setRequired(true)))
     .addSubcommand((s) => s.setName('collection').setDescription('Show your (or someone else\'s) completion progress.')
-      .addUserOption((o) => o.setName('user').setDescription('Whose progress to show').setRequired(false))),
+      .addUserOption((o) => o.setName('user').setDescription('Whose progress to show').setRequired(false)))
+    .addSubcommand((s) => s.setName('redeem').setDescription('Use duplicates of one flag to redeem a rarer one — maybe even an event flag.')
+      .addStringOption((o) => o.setName('flag').setDescription('One of the duplicates to use (its country decides what you can reach)').setRequired(true).setAutocomplete(true))
+      .addIntegerOption((o) => o.setName('count').setDescription('How many copies of that country to use (default 5)').setRequired(false).setMinValue(2).setMaxValue(20))),
 
   new SlashCommandBuilder().setName('trade').setDescription('Trade caught flags with another player.')
     .addSubcommand((s) => s.setName('start').setDescription('Start a trade with someone.')
@@ -3648,6 +3651,26 @@ function flagValue(inst) {
   return Math.round(value);
 }
 
+// Every single catchable flag also gets its own numbered rank — T1 is the
+// single rarest flag in the whole dex, T<total> the single most common —
+// on top of (not instead of) the 6 named tiers above. Historical flags
+// are rarer than any normal country (they never spawn on their own), so
+// they always take the lowest numbers; the rest are ranked by spawn
+// weight, rarest (lowest weight) first. Recomputed on demand — cheap
+// enough (a few hundred entries) that there's no need to cache it.
+function computeTierRanking() {
+  const historicalCodes = HISTORICAL_FLAGS.map((h) => h.code);
+  const countryCodes = [...COUNTRIES]
+    .sort((a, b) => countryWeight(a.code) - countryWeight(b.code) || a.name.localeCompare(b.name))
+    .map((c) => c.code);
+  return [...historicalCodes, ...countryCodes];
+}
+function tierRankFor(code) {
+  const ranking = computeTierRanking();
+  const idx = ranking.indexOf(code);
+  return { rank: idx + 1, total: ranking.length };
+}
+
 function pickRandomCountry() {
   // A running event only RARELY supplies the spawn (its own `chance`, e.g.
   // 15%) — the rest of the time spawning falls through to the normal
@@ -4072,8 +4095,10 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
           '/boss give-coins/promote/fire (for whoever a job\'s employee\n' +
           '            reports to)\n' +
           '/flags list/info/last/favorite/give/count/duplicates/compare/\n' +
-          '            collection (FlagsDex: flags spawn on a timer — hit\n' +
-          '            Catch or type the country name to catch one)\n' +
+          '            collection/redeem (FlagsDex: flags spawn on a\n' +
+          '            timer — hit Catch or type the country name to\n' +
+          '            catch one; redeem trades duplicates for a rarer\n' +
+          '            flag, maybe even an event one)\n' +
           '/trade start/add/remove/cancel/history (trade caught flags)\n' +
           '/collector settings/info, /collector friend, /collector block\n' +
           '/flagsconfig (admins: set up the FlagsDex spawn channel)\n' +
@@ -4769,9 +4794,10 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
         const inst = list.find((i) => i.id === flagId);
         if (!inst) { await interaction.reply({ content: "Couldn't find that flag in your collection.", ephemeral: true }); return; }
         const tier = rarityTierFor(inst.code);
+        const { rank, total } = tierRankFor(inst.code);
         const embed = new EmbedBuilder().setTitle(`${inst.special ? '✨ ' : ''}${inst.name}`).setColor(inst.special ? 0xf1c40f : 0x3498db)
           .setThumbnail(flagImageUrl(inst.code)).addFields(
-            { name: 'Rarity', value: `${tier.emoji} ${tier.name}`, inline: true },
+            { name: 'Rarity', value: `${tier.emoji} ${tier.name} (T${rank}/T${total})`, inline: true },
             { name: 'Worth', value: `${flagValue(inst)}`, inline: true },
             { name: 'Caught', value: `<t:${Math.floor(inst.caughtAt / 1000)}:R>`, inline: true },
             { name: 'Favorite', value: inst.favorite ? 'Yes ⭐' : 'No', inline: true },
@@ -4871,6 +4897,76 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
         const embed = new EmbedBuilder().setTitle(`📊 ${targetUser.username}'s FlagsDex progress`).setColor(0x2ecc71)
           .setDescription(`**${unique.size} / ${totalCatchable}** countries (${pct}%)\n${list.length} flags caught in total, ${list.filter((i) => i.special).length} shiny, ${list.filter((i) => i.fromEvent).length} from events.\n💰 Total worth: **${totalWorth}**`);
         await interaction.reply({ embeds: [embed] });
+        return;
+      }
+
+      if (sub === 'redeem') {
+        const baseFlagId = interaction.options.getString('flag');
+        const count = interaction.options.getInteger('count') || 5;
+        const list = (data.flagCollections[interaction.user.id] ??= []);
+        const base = list.find((i) => i.id === baseFlagId);
+        if (!base) { await interaction.reply({ content: "Couldn't find that flag in your collection.", ephemeral: true }); return; }
+        if (base.favorite) { await interaction.reply({ content: `**${base.name}** is favorited — un-favorite it first with \`/flags favorite\` if you want to redeem copies of it.`, ephemeral: true }); return; }
+
+        // Pick which `count` instances to actually sacrifice: the SAME
+        // country as `base`, never a favorite, cheapest (lowest worth)
+        // first — so if some of your duplicates are shiny or event-tagged
+        // you keep the best ones and only spend the plain copies.
+        const candidates = list.filter((i) => i.name === base.name && !i.favorite).sort((a, b) => flagValue(a) - flagValue(b));
+        if (candidates.length < count) {
+          await interaction.reply({ content: `You only have **${candidates.length}** non-favorited **${base.name}**${candidates.length === 1 ? '' : 's'} — need **${count}** to redeem. Lower \`count\` or catch/trade for more.`, ephemeral: true });
+          return;
+        }
+        const spent = candidates.slice(0, count);
+        const spentIds = new Set(spent.map((i) => i.id));
+        const spentValue = spent.reduce((sum, i) => sum + flagValue(i), 0);
+        for (let i = list.length - 1; i >= 0; i -= 1) { if (spentIds.has(list[i].id)) list.splice(i, 1); }
+
+        // What you get back — a "trading place" rate, not a random freebie:
+        // a running event gets first crack at supplying the reward (rare,
+        // same odds as a normal spawn pulling from it), otherwise you move
+        // exactly one rarity tier up from what you spent; if you were
+        // already at the top of the normal ladder, the payout is a
+        // guaranteed historical flag instead, since there's nowhere higher
+        // to go on the normal side.
+        const baseTier = rarityTierFor(base.code);
+        const tierIdx = RARITY_TIERS.findIndex((t) => t.name === baseTier.name);
+        const active = data.flagActiveEvent;
+        let rewardCountry;
+        let fromEvent = null;
+        if (isEventLive(active) && Math.random() < 0.35) {
+          const tmpl = data.flagEvents[active.name];
+          const pool = tmpl.names.map((n) => findAnyFlagByName(n)).filter(Boolean);
+          if (pool.length) { rewardCountry = pool[Math.floor(Math.random() * pool.length)]; fromEvent = active.name; }
+        }
+        if (!rewardCountry) {
+          if (tierIdx <= 0) {
+            rewardCountry = HISTORICAL_FLAGS[Math.floor(Math.random() * HISTORICAL_FLAGS.length)];
+          } else {
+            const targetTier = RARITY_TIERS[tierIdx - 1];
+            const pool = COUNTRIES.filter((c) => rarityTierFor(c.code).name === targetTier.name);
+            rewardCountry = (pool.length ? pool : COUNTRIES)[Math.floor(Math.random() * (pool.length || COUNTRIES.length))];
+          }
+        }
+        const special = Math.random() < 0.05; // a guaranteed upgrade gets a boosted shiny shot
+        const instance = { id: `f_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`, code: rewardCountry.code, name: rewardCountry.name, special, fromEvent, caughtAt: Date.now(), favorite: false };
+        list.push(instance);
+        const newlyUnlocked = checkAchievements(interaction.user.id);
+        saveData(data);
+
+        const rewardTier = rarityTierFor(instance.code);
+        const rewardValue = flagValue(instance);
+        const { rank, total } = tierRankFor(instance.code);
+        const embed = new EmbedBuilder().setTitle('🔁 Redeemed!').setColor(special ? 0xf1c40f : 0x3498db)
+          .setThumbnail(flagImageUrl(instance.code))
+          .addFields(
+            { name: 'Spent', value: `${count}x **${base.name}** (worth ${spentValue} total)`, inline: false },
+            { name: 'Received', value: `${special ? '✨ ' : ''}${rewardTier.emoji} **${instance.name}**${fromEvent ? ` 📅 (${fromEvent} event!)` : ''}`, inline: false },
+            { name: 'Rarity', value: `${rewardTier.name} — T${rank}/T${total}`, inline: true },
+            { name: 'Worth', value: `${rewardValue}`, inline: true },
+          );
+        await interaction.reply({ embeds: [embed] });
+        if (newlyUnlocked.length) await interaction.followUp({ embeds: [achievementUnlockEmbed(interaction.user, newlyUnlocked)] }).catch(() => {});
         return;
       }
     }
@@ -5256,10 +5352,11 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
         if (sub === 'info') {
           const inst = list[idx];
           const tier = rarityTierFor(inst.code);
+          const { rank, total } = tierRankFor(inst.code);
           const embed = new EmbedBuilder().setTitle(`${inst.special ? '✨ ' : ''}${inst.name}`).setColor(inst.special ? 0xf1c40f : 0x3498db)
             .setThumbnail(flagImageUrl(inst.code)).addFields(
               { name: 'Owner', value: `<@${target.id}>`, inline: true },
-              { name: 'Rarity', value: `${tier.emoji} ${tier.name} (worth ${flagValue(inst)})`, inline: true },
+              { name: 'Rarity', value: `${tier.emoji} ${tier.name} T${rank}/T${total} (worth ${flagValue(inst)})`, inline: true },
               { name: 'Caught', value: `<t:${Math.floor(inst.caughtAt / 1000)}:R>`, inline: true },
               { name: 'From event', value: inst.fromEvent ? `📅 ${inst.fromEvent}` : '—', inline: true },
               { name: 'ID', value: `#${inst.id.slice(-5)}`, inline: true },
@@ -5395,8 +5492,9 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
           const shown = g.names.slice(0, 12).join(', ');
           lines.push(`${g.tier.emoji} **${g.tier.name}** — worth **${g.tier.value}**. ${g.names.length} flag(s): ${shown}${g.names.length > 12 ? `, +${g.names.length - 12} more` : ''}`);
         }
+        const rankTotal = HISTORICAL_FLAGS.length + COUNTRIES.length;
         const embed = new EmbedBuilder().setTitle('🌍 FlagsDex rarity tiers — rarest to most common').setColor(0x9b59b6)
-          .setDescription(`${lines.join('\n\n')}\n\n✨ Shiny triples a flag's worth, and catching one during an event doubles it again.`);
+          .setDescription(`${lines.join('\n\n')}\n\nEvery flag also has its own numbered rank, **T1** (the single rarest) through **T${rankTotal}** (the single most common) — check \`/flags info\` on any of yours to see its exact rank.\n✨ Shiny triples a flag's worth, and catching one during an event doubles it again.\n🔁 Got duplicates? \`/flags redeem\` trades some in for a rarer one.`);
         await interaction.reply({ embeds: [embed] });
         return;
       }
