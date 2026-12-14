@@ -99,7 +99,7 @@ const GUILD_KEYS = [
   'teams', 'coins', 'lastDaily', 'boosts', 'players', 'cityTeams', 'playerGoals', 'awards', 'liveRanking', 'rankProtectionSaves', 'starPlayersSeeded', 'detentions',
   'jobs', 'jobQuestions', 'jobApplicationsChannelId', 'vacationLogChannelId', 'employees',
   'flagConfig', 'flagCollections', 'flagBlacklist', 'flagFriends', 'flagBlocked', 'flagTradeHistory', 'flagRarity', 'flagPrivate', 'flagAchievements', 'flagGivenCount',
-  'flagEvents', 'flagActiveEvent', 'flagEventHistory',
+  'flagEvents', 'flagActiveEvent', 'flagEventHistory', 'flagLuck',
 ];
 function newGuildStore() {
   return {
@@ -123,6 +123,7 @@ function newGuildStore() {
     flagEvents: {}, // name -> { names: [countryName,...], chance } — reusable event templates admins build once and start again later
     flagActiveEvent: null, // { name, until, startedAt } or null — `until: null` means indefinite (runs until manually stopped)
     flagEventHistory: [], // [{ name, startedAt, endedAt }] — past runs of an event, most recent first (capped), so a finished event is easy to find and start again
+    flagLuck: null, // { multiplier: 2|4|8, until, startedAt } or null — `until: null` means indefinite, same convention as flagActiveEvent
   };
 }
 function currentGuildId() { return guildContext.getStore()?.guildId || '__global__'; }
@@ -2971,6 +2972,7 @@ const slashCommands = [
   new SlashCommandBuilder().setName('flagsadmin').setDescription('Admins: the full FlagsDex admin toolkit.')
     .addSubcommand((s) => s.setName('spawn').setDescription('Force a flag to spawn right now — any country, any historical flag.')
       .addStringOption((o) => o.setName('country').setDescription('Pick any country/historical flag, or leave blank for random').setRequired(false).setAutocomplete(true))
+      .addStringOption((o) => o.setName('event').setDescription('Tag this spawn with one of your saved events (pulls from its pool/flavor)').setRequired(false).setAutocomplete(true))
       .addBooleanOption((o) => o.setName('special').setDescription('Force it to spawn as shiny?').setRequired(false))
       .addIntegerOption((o) => o.setName('amount').setDescription('Spawn-bomb: how many copies in a row (default 1)').setRequired(false).setMinValue(1).setMaxValue(20)))
     .addSubcommand((s) => s.setName('give').setDescription('Directly give someone a caught flag.')
@@ -3012,7 +3014,7 @@ const slashCommands = [
     .addSubcommandGroup((g) => g.setName('event').setDescription('Reusable spawn events — rare bonus flags for a limited time.')
       .addSubcommand((s) => s.setName('create').setDescription('Save a reusable event template.')
         .addStringOption((o) => o.setName('name').setDescription('Event name').setRequired(true).setMaxLength(40))
-        .addStringOption((o) => o.setName('flags').setDescription('Comma-separated country/historical flag names').setRequired(true).setMaxLength(500))
+        .addStringOption((o) => o.setName('flags').setDescription('Comma-separated country/historical flag names — leave blank for "any flag"').setRequired(false).setMaxLength(500))
         .addIntegerOption((o) => o.setName('chance').setDescription('% chance each spawn pulls from it while active (default 15 = rare)').setRequired(false).setMinValue(1).setMaxValue(100))
         .addStringOption((o) => o.setName('flavor').setDescription('Custom flavor line, e.g. "It\'s a Christmassy Ball!"').setRequired(false).setMaxLength(150)))
       .addSubcommand((s) => s.setName('start').setDescription('Activate a saved event here, for as long as you want.')
@@ -3022,7 +3024,13 @@ const slashCommands = [
       .addSubcommand((s) => s.setName('list').setDescription('List saved event templates.'))
       .addSubcommand((s) => s.setName('history').setDescription('See past event runs, ready to start again.'))
       .addSubcommand((s) => s.setName('delete').setDescription('Delete a saved event template.')
-        .addStringOption((o) => o.setName('name').setDescription('Event to delete').setRequired(true).setAutocomplete(true)))),
+        .addStringOption((o) => o.setName('name').setDescription('Event to delete').setRequired(true).setAutocomplete(true))))
+    .addSubcommandGroup((g) => g.setName('luck').setDescription('Luck boosts — increase the odds of rarer flags spawning here.')
+      .addSubcommand((s) => s.setName('set').setDescription('Turn on a Luck boost.')
+        .addIntegerOption((o) => o.setName('multiplier').setDescription('How much rarer flags get boosted').setRequired(true).addChoices({ name: '2x', value: 2 }, { name: '4x', value: 4 }, { name: '8x', value: 8 }))
+        .addIntegerOption((o) => o.setName('minutes').setDescription('How long it lasts — leave blank to run indefinitely').setRequired(false).setMinValue(1)))
+      .addSubcommand((s) => s.setName('off').setDescription('Turn off the current Luck boost.'))
+      .addSubcommand((s) => s.setName('status').setDescription('Show whether a Luck boost is active.'))),
 
   new SlashCommandBuilder().setName('flagsdex').setDescription('About FlagsDex, and achievements you can unlock.')
     .addSubcommand((s) => s.setName('about').setDescription('How FlagsDex works and what you can do.'))
@@ -3620,20 +3628,58 @@ function tradeKey(guildId, idA, idB) { return [guildId, ...[idA, idB].sort()].jo
 // until an admin stops it by hand — as long as the admin wants.
 function isEventLive(active) { return !!active && (active.until === null || active.until > Date.now()); }
 
-// Rarity tiers, rarest first. A country's spawn weight (set per-country via
-// `/flagsadmin rarity`, default 10) decides its tier — lower weight means
-// it spawns less often AND is worth more. Historical flags never spawn on
-// their own (admin-only), so they're always Mythic.
+// Tiny deterministic string hash (FNV-1a) — used everywhere below that
+// needs the SAME "random" number for the same country code every time
+// (default rarity bucket, base battle stats), so two servers that never
+// touched `/flagsadmin rarity` still agree on who's rare, and a country's
+// base stats don't reshuffle every time the bot restarts.
+function hashString(str) {
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < str.length; i += 1) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+// Rarity tiers, rarest (and most valuable/strongest) first. A country's
+// spawn weight (set per-country via `/flagsadmin rarity`, default comes
+// from `defaultWeightFor` below) decides its tier — lower weight means it
+// spawns less often, is worth more, AND hits harder. Historical flags
+// never spawn on their own (admin-only), so they always sit in their own
+// tier, Mythic, above even Ultra Rare — the "other higher tier" above the
+// normal ladder.
 const RARITY_TIERS = [
-  { name: 'Mythic', emoji: '🟣', minWeight: 1, maxWeight: 1, value: 100 },
-  { name: 'Legendary', emoji: '🟠', minWeight: 2, maxWeight: 3, value: 50 },
-  { name: 'Epic', emoji: '🔴', minWeight: 4, maxWeight: 6, value: 25 },
-  { name: 'Rare', emoji: '🔵', minWeight: 7, maxWeight: 9, value: 12 },
-  { name: 'Uncommon', emoji: '🟢', minWeight: 10, maxWeight: 13, value: 6 },
-  { name: 'Common', emoji: '⚪', minWeight: 14, maxWeight: Infinity, value: 2 },
+  { name: 'Ultra Rare', emoji: '🟣', minWeight: 1, maxWeight: 2, value: 150, pct: 2, hp: [3000, 5000], atk: [3500, 5000] },
+  { name: 'Legendary', emoji: '🟠', minWeight: 3, maxWeight: 5, value: 80, pct: 4, hp: [2000, 3000], atk: [2500, 3500] },
+  { name: 'Super Rare', emoji: '🔴', minWeight: 6, maxWeight: 10, value: 40, pct: 7, hp: [1300, 2000], atk: [1700, 2500] },
+  { name: 'Rare', emoji: '🔵', minWeight: 11, maxWeight: 18, value: 18, pct: 12, hp: [800, 1300], atk: [1000, 1700] },
+  { name: 'Uncommon', emoji: '🟢', minWeight: 19, maxWeight: 30, value: 7, pct: 25, hp: [400, 800], atk: [500, 1000] },
+  { name: 'Common', emoji: '⚪', minWeight: 31, maxWeight: Infinity, value: 2, pct: 50, hp: [150, 400], atk: [150, 500] },
 ];
-const HISTORICAL_TIER = { name: 'Mythic', emoji: '🏺', minWeight: 0, maxWeight: 0, value: 120 };
-function countryWeight(code) { return Math.max(1, data.flagRarity[code] ?? 10); }
+const HISTORICAL_TIER = { name: 'Mythic', emoji: '🏺', minWeight: 0, maxWeight: 0, value: 220, hp: [4000, 6000], atk: [4000, 6000] };
+
+// Out of the box (before any admin touches `/flagsadmin rarity`), weight
+// isn't flat — it's a deterministic pyramid distribution driven by each
+// tier's `pct` share above (~50% Common down to ~2% Ultra Rare), so rarer
+// balls are genuinely harder to find even on a server that never
+// configures anything. The same country code always lands in the same
+// bucket (and the same spot within it), so this doesn't reshuffle on
+// restart; an admin override via `/flagsadmin rarity` always wins.
+function defaultWeightFor(code) {
+  const h = hashString(code);
+  const pct = (h % 10000) / 100; // 0.00–99.99, uniform
+  let cum = 0;
+  for (const t of RARITY_TIERS) {
+    cum += t.pct;
+    if (pct < cum) {
+      const span = (t.maxWeight === Infinity ? t.minWeight + 20 : t.maxWeight) - t.minWeight;
+      return t.minWeight + (Math.floor(h / 10000) % (span + 1));
+    }
+  }
+  return RARITY_TIERS[RARITY_TIERS.length - 1].minWeight;
+}
+function countryWeight(code) { return Math.max(1, data.flagRarity[code] ?? defaultWeightFor(code)); }
 function rarityTierFor(code) {
   if (typeof code === 'string' && code.startsWith('hist:')) return HISTORICAL_TIER;
   const w = countryWeight(code);
@@ -3649,6 +3695,28 @@ function flagValue(inst) {
   if (inst.special) value *= 3;
   if (inst.fromEvent) value *= 2;
   return Math.round(value);
+}
+
+// Battle cards: every flag has its own HP/Attack, deterministic per
+// country code (so, like a Pokédex, every Brazil anyone ever catches has
+// the same BASE stats) within its tier's range, then nudged per-instance
+// for a shiny (+20%) or event-tagged (+10%) catch so two copies of the
+// same country aren't identical if one's special.
+function baseStatsFor(code) {
+  const tier = rarityTierFor(code);
+  const h = hashString(`${code}:stats`);
+  const hpSpan = tier.hp[1] - tier.hp[0];
+  const atkSpan = tier.atk[1] - tier.atk[0];
+  const hp = tier.hp[0] + (h % (hpSpan + 1));
+  const atk = tier.atk[0] + (Math.floor(h / 97) % (atkSpan + 1));
+  return { hp, atk };
+}
+function statsForInstance(inst) {
+  const base = baseStatsFor(inst.code);
+  let mult = 1;
+  if (inst.special) mult *= 1.2;
+  if (inst.fromEvent) mult *= 1.1;
+  return { hp: Math.round(base.hp * mult), atk: Math.round(base.atk * mult) };
 }
 
 // Every single catchable flag also gets its own numbered rank — T1 is the
@@ -3671,24 +3739,43 @@ function tierRankFor(code) {
   return { rank: idx + 1, total: ranking.length };
 }
 
+// A running Luck boost (2x/4x/8x, set via `/flagsadmin luck set`) is a
+// server-wide, temporary modifier — like the event system, `until: null`
+// means it runs indefinitely until turned off by hand. Returns 1 (no
+// effect) once it's expired or absent; the scheduler tick clears an
+// expired one out of `data.flagLuck` so it doesn't linger forever.
+function currentLuckMultiplier() {
+  const luck = data.flagLuck;
+  if (!luck) return 1;
+  if (luck.until !== null && luck.until <= Date.now()) return 1;
+  return luck.multiplier;
+}
+
 function pickRandomCountry() {
   // A running event only RARELY supplies the spawn (its own `chance`, e.g.
   // 15%) — the rest of the time spawning falls through to the normal
   // weighted pool below, exactly like real Ballsdex's limited-event balls.
+  // An event template with no `names` saved (a wildcard event) can pull
+  // ANY country, not just one fixed list — "the event command can be on
+  // any ball, not 100% one ball".
   const active = data.flagActiveEvent;
   if (isEventLive(active)) {
     const tmpl = data.flagEvents[active.name];
-    if (tmpl && tmpl.names.length && Math.random() * 100 < (tmpl.chance ?? 15)) {
-      const pool = tmpl.names.map((n) => findAnyFlagByName(n)).filter(Boolean);
+    if (tmpl && Math.random() * 100 < (tmpl.chance ?? 15)) {
+      const pool = tmpl.names.length ? tmpl.names.map((n) => findAnyFlagByName(n)).filter(Boolean) : COUNTRIES;
       if (pool.length) {
         const picked = pool[Math.floor(Math.random() * pool.length)];
         return { ...picked, fromEvent: active.name }; // shallow copy — never mutate the shared COUNTRIES/HISTORICAL_FLAGS entry
       }
     }
   }
-  const weights = data.flagRarity;
+  // Luck dampens the weight spread: raising a low (rare) weight to the
+  // power of 1/luck pulls it proportionally closer to the common weights,
+  // so rare countries become noticeably more competitive the higher the
+  // multiplier goes. At luck 1 (no boost) this is a no-op — w^1 = w.
+  const luck = currentLuckMultiplier();
   let total = 0;
-  const entries = COUNTRIES.map((c) => { const w = Math.max(1, weights[c.code] ?? 10); total += w; return { c, w }; });
+  const entries = COUNTRIES.map((c) => { const w = Math.pow(countryWeight(c.code), 1 / luck); total += w; return { c, w }; });
   let r = Math.random() * total;
   for (const e of entries) { r -= e.w; if (r <= 0) return e.c; }
   return entries[entries.length - 1].c;
@@ -3846,6 +3933,15 @@ setInterval(() => {
       try {
         const active = data.flagActiveEvent;
         if (active && active.until !== null && active.until <= Date.now()) endActiveEvent(guild, 'expired');
+        const luck = data.flagLuck;
+        if (luck && luck.until !== null && luck.until <= Date.now()) {
+          data.flagLuck = null;
+          saveData(data);
+          if (data.flagConfig.channelId) {
+            const channel = guild.channels.cache.get(data.flagConfig.channelId);
+            if (channel?.isTextBased?.()) channel.send(`🍀 The **${luck.multiplier}x Luck** boost has worn off.`).catch(() => {});
+          }
+        }
         const cfg = data.flagConfig;
         if (!cfg.enabled || !cfg.channelId || cfg.lockdown) return;
         const runtime = getFlagRuntime(guild.id);
@@ -4795,11 +4891,14 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
         if (!inst) { await interaction.reply({ content: "Couldn't find that flag in your collection.", ephemeral: true }); return; }
         const tier = rarityTierFor(inst.code);
         const { rank, total } = tierRankFor(inst.code);
+        const stats = statsForInstance(inst);
         const embed = new EmbedBuilder().setTitle(`${inst.special ? '✨ ' : ''}${inst.name}`).setColor(inst.special ? 0xf1c40f : 0x3498db)
           .setThumbnail(flagImageUrl(inst.code)).addFields(
             { name: 'Rarity', value: `${tier.emoji} ${tier.name} (T${rank}/T${total})`, inline: true },
             { name: 'Worth', value: `${flagValue(inst)}`, inline: true },
             { name: 'Caught', value: `<t:${Math.floor(inst.caughtAt / 1000)}:R>`, inline: true },
+            { name: '❤️ HP', value: `${stats.hp}`, inline: true },
+            { name: '⚔️ Attack', value: `${stats.atk}`, inline: true },
             { name: 'Favorite', value: inst.favorite ? 'Yes ⭐' : 'No', inline: true },
             { name: 'From event', value: inst.fromEvent ? `📅 ${inst.fromEvent}` : '—', inline: true },
             { name: 'ID', value: `#${inst.id.slice(-5)}`, inline: true },
@@ -4936,7 +5035,7 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
         let fromEvent = null;
         if (isEventLive(active) && Math.random() < 0.35) {
           const tmpl = data.flagEvents[active.name];
-          const pool = tmpl.names.map((n) => findAnyFlagByName(n)).filter(Boolean);
+          const pool = tmpl.names.length ? tmpl.names.map((n) => findAnyFlagByName(n)).filter(Boolean) : COUNTRIES;
           if (pool.length) { rewardCountry = pool[Math.floor(Math.random() * pool.length)]; fromEvent = active.name; }
         }
         if (!rewardCountry) {
@@ -5224,6 +5323,15 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
           const flagsRaw = interaction.options.getString('flags');
           const chance = interaction.options.getInteger('chance') ?? 15;
           const flavor = interaction.options.getString('flavor') || null;
+          // Leaving `flags` blank makes a wildcard event — "the event
+          // command can be on any ball, not 100% one ball" — it can pull
+          // ANY country when it fires, instead of one fixed list.
+          if (!flagsRaw) {
+            data.flagEvents[evName] = { names: [], chance, flavor };
+            saveData(data);
+            await interaction.reply({ content: `✅ Saved wildcard event **${evName}** — 🎲 any flag can come from it (**${chance}%** chance each spawn, while active)${flavor ? `\n_${flavor}_` : ''}. It's reusable — start it again anytime with \`/flagsadmin event start\`.` });
+            return;
+          }
           const requestedNames = flagsRaw.split(',').map((s) => s.trim()).filter(Boolean);
           const resolved = requestedNames.map((n) => findAnyFlagByName(n)).filter(Boolean);
           if (!resolved.length) { await interaction.reply({ content: "None of those matched a country or historical flag name — check the spelling.", ephemeral: true }); return; }
@@ -5259,7 +5367,7 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
             const t = data.flagEvents[n];
             const live = active && active.name === n && isEventLive(active);
             const liveText = !live ? '' : active.until === null ? ' (active, no time limit)' : ` (active, ends <t:${Math.floor(active.until / 1000)}:R>)`;
-            return `${live ? '🟢' : '⚪'} **${n}** — ${t.names.length} flag(s), ${t.chance}% chance${liveText}`;
+            return `${live ? '🟢' : '⚪'} **${n}** — ${t.names.length ? `${t.names.length} flag(s)` : '🎲 any flag'}, ${t.chance}% chance${liveText}`;
           });
           await interaction.reply({ content: lines.join('\n') });
           return;
@@ -5281,6 +5389,33 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
           if (data.flagActiveEvent?.name === evName) data.flagActiveEvent = null;
           saveData(data);
           await interaction.reply({ content: `🗑️ Deleted event **${evName}**.` });
+          return;
+        }
+      }
+
+      if (group === 'luck') {
+        if (sub === 'set') {
+          const multiplier = interaction.options.getInteger('multiplier');
+          const minutes = interaction.options.getInteger('minutes'); // omitted = indefinite, same convention as events
+          data.flagLuck = { multiplier, until: minutes ? Date.now() + minutes * 60 * 1000 : null, startedAt: Date.now() };
+          saveData(data);
+          const lengthText = minutes ? `for the next **${minutes} minutes**` : 'with **no time limit** — turn it off anytime with `/flagsadmin luck off`';
+          await interaction.reply({ content: `🍀 **${multiplier}x Luck** is active ${lengthText} — rarer flags are now noticeably more likely to spawn.` });
+          return;
+        }
+        if (sub === 'off') {
+          if (!data.flagLuck) { await interaction.reply({ content: 'No Luck boost is active here.', ephemeral: true }); return; }
+          const was = data.flagLuck.multiplier;
+          data.flagLuck = null;
+          saveData(data);
+          await interaction.reply({ content: `🛑 Turned off the **${was}x Luck** boost.` });
+          return;
+        }
+        if (sub === 'status') {
+          const luck = data.flagLuck;
+          if (!luck || currentLuckMultiplier() === 1) { await interaction.reply({ content: 'No Luck boost is active here.', ephemeral: true }); return; }
+          const lengthText = luck.until === null ? 'no time limit' : `ends <t:${Math.floor(luck.until / 1000)}:R>`;
+          await interaction.reply({ content: `🍀 **${luck.multiplier}x Luck** is active (${lengthText}).` });
           return;
         }
       }
@@ -5311,14 +5446,27 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
       if (sub === 'spawn') {
         if (!data.flagConfig.channelId) { await interaction.reply({ content: 'Set a spawn channel first with `/flagsconfig channel`.', ephemeral: true }); return; }
         const countryName = interaction.options.getString('country');
+        const eventName = interaction.options.getString('event');
         const specialOpt = interaction.options.getBoolean('special');
         const amount = interaction.options.getInteger('amount') || 1;
         let forced = null;
-        if (countryName) {
+        let forcedEventTag = null;
+        if (eventName) {
+          // Reuse a saved event's pool/flavor for an on-demand spawn without
+          // needing to formally `/flagsadmin event start` it first.
+          const tmpl = data.flagEvents[eventName];
+          if (!tmpl) { await interaction.reply({ content: `No saved event called "${eventName}". Create one first with \`/flagsadmin event create\`.`, ephemeral: true }); return; }
+          const pool = tmpl.names.length ? tmpl.names.map((n) => findAnyFlagByName(n)).filter(Boolean) : COUNTRIES;
+          if (!pool.length) { await interaction.reply({ content: `Event **${eventName}** has no valid flags to pull from.`, ephemeral: true }); return; }
+          forced = countryName ? findAnyFlagByName(countryName) : pool[Math.floor(Math.random() * pool.length)];
+          if (!forced) { await interaction.reply({ content: `Couldn't find a country or historical flag named "${countryName}".`, ephemeral: true }); return; }
+          forcedEventTag = eventName;
+        } else if (countryName) {
           forced = findAnyFlagByName(countryName);
           if (!forced) { await interaction.reply({ content: `Couldn't find a country or historical flag named "${countryName}".`, ephemeral: true }); return; }
         }
-        const label = forced ? `**${forced.name}**${forced.historical ? ' 🏺 (historical)' : ''}` : 'a random flag';
+        if (forced && forcedEventTag) forced = { ...forced, fromEvent: forcedEventTag };
+        const label = forced ? `**${forced.name}**${forced.historical ? ' 🏺 (historical)' : ''}${forcedEventTag ? ` 📅 (${forcedEventTag})` : ''}` : 'a random flag';
         await interaction.reply({ content: `🌍 Force-spawning ${amount > 1 ? `**${amount}x** ` : ''}${label}${amount > 1 ? ' in a row' : ''}...`, ephemeral: true });
         for (let i = 0; i < amount; i += 1) {
           await spawnFlag(guild, data.flagConfig.channelId, forced, specialOpt === null ? undefined : specialOpt);
@@ -5353,11 +5501,13 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
           const inst = list[idx];
           const tier = rarityTierFor(inst.code);
           const { rank, total } = tierRankFor(inst.code);
+          const stats = statsForInstance(inst);
           const embed = new EmbedBuilder().setTitle(`${inst.special ? '✨ ' : ''}${inst.name}`).setColor(inst.special ? 0xf1c40f : 0x3498db)
             .setThumbnail(flagImageUrl(inst.code)).addFields(
               { name: 'Owner', value: `<@${target.id}>`, inline: true },
               { name: 'Rarity', value: `${tier.emoji} ${tier.name} T${rank}/T${total} (worth ${flagValue(inst)})`, inline: true },
               { name: 'Caught', value: `<t:${Math.floor(inst.caughtAt / 1000)}:R>`, inline: true },
+              { name: '❤️ HP / ⚔️ Attack', value: `${stats.hp} / ${stats.atk}`, inline: true },
               { name: 'From event', value: inst.fromEvent ? `📅 ${inst.fromEvent}` : '—', inline: true },
               { name: 'ID', value: `#${inst.id.slice(-5)}`, inline: true },
             );
