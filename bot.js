@@ -3607,9 +3607,16 @@ function resolveCountryGuess(raw) {
 // every ~20s for every server. Losing a countdown or a live, not-yet-caught
 // spawn on restart is a non-issue; losing a player's collection would not
 // be, and that still goes through saveData() as normal.
+// `pendingByMessage` holds EVERY uncaught spawn in the guild at once, keyed
+// by its spawn message's id — not just the latest one. A spawn-bomb
+// (`/flagsadmin spawn amount:5`) or an admin force-spawn landing on top of
+// a natural spawn used to overwrite a single `pending` slot, so every
+// message except the newest became uncatchable ("Too slow"/wrong-flag
+// errors on Catch) even though it was still sitting there uncaught. Each
+// message now tracks its own pending flag independently.
 const flagRuntime = new Map();
 function getFlagRuntime(guildId) {
-  if (!flagRuntime.has(guildId)) flagRuntime.set(guildId, { pending: null, nextSpawnAt: 0 });
+  if (!flagRuntime.has(guildId)) flagRuntime.set(guildId, { pendingByMessage: new Map(), nextSpawnAt: 0 });
   return flagRuntime.get(guildId);
 }
 // Random delay in ms until the next spawn, per the server's configured
@@ -3840,7 +3847,7 @@ async function spawnFlag(guild, channelId, forcedCountry, forcedSpecial) {
   }
   const msg = await channel.send({ embeds: [embed], files, components: [flagSpawnButtonsRow()] }).catch(() => null);
   if (!msg) return;
-  getFlagRuntime(guild.id).pending = { code: country.code, name: country.name, special, fromEvent: country.fromEvent || null, messageId: msg.id, channelId, spawnedAt: Date.now() };
+  getFlagRuntime(guild.id).pendingByMessage.set(msg.id, { code: country.code, name: country.name, special, fromEvent: country.fromEvent || null, messageId: msg.id, channelId, spawnedAt: Date.now() });
 }
 
 // Core catch logic, shared by both catch paths (typing the name in chat, or
@@ -3849,8 +3856,8 @@ async function spawnFlag(guild, channelId, forcedCountry, forcedSpecial) {
 // submitting it) so each caller can report that instead of double-awarding.
 async function finalizeCatch(guildId, user, pending) {
   const runtime = getFlagRuntime(guildId);
-  if (!runtime.pending || runtime.pending.messageId !== pending.messageId) return null; // already caught — avoid a double-catch race
-  runtime.pending = null;
+  if (runtime.pendingByMessage.get(pending.messageId) !== pending) return null; // already caught — avoid a double-catch race
+  runtime.pendingByMessage.delete(pending.messageId);
   const uid = user.id;
   const list = (data.flagCollections[uid] ??= []);
   const instance = { id: `f_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`, code: pending.code, name: pending.name, special: pending.special, fromEvent: pending.fromEvent || null, caughtAt: Date.now(), favorite: false };
@@ -3890,10 +3897,16 @@ async function handleFlagMessage(message) {
   if (cfg.lockdown) return;
   if (data.flagBlacklist[message.author.id]) return;
   const runtime = getFlagRuntime(message.guild.id);
-  if (!runtime.pending) return; // spawning itself is time-based now (see the scheduler below), not message-driven
+  if (!runtime.pendingByMessage.size) return; // spawning itself is time-based now (see the scheduler below), not message-driven
 
   const guess = resolveCountryGuess(message.content);
-  if (guess && guess.code === runtime.pending.code) await catchFlag(message, runtime.pending);
+  if (!guess) return;
+  // Several flags can be sitting uncaught at once (spawn-bombs, or an admin
+  // force-spawn landing on top of a natural one) — match the guess against
+  // whichever pending flag it fits, oldest first, not just "the" one.
+  for (const pending of runtime.pendingByMessage.values()) {
+    if (guess.code === pending.code) { await catchFlag(message, pending); return; }
+  }
 }
 
 // Ends the currently-running event (if any) and files it into
@@ -3945,7 +3958,7 @@ setInterval(() => {
         const cfg = data.flagConfig;
         if (!cfg.enabled || !cfg.channelId || cfg.lockdown) return;
         const runtime = getFlagRuntime(guild.id);
-        if (runtime.pending) return; // don't spawn a second one on top of an uncaught flag
+        if (runtime.pendingByMessage.size) return; // don't let natural spawning pile more on top of an uncaught flag (an admin force-spawn can still do that on purpose)
         if (!runtime.nextSpawnAt) { runtime.nextSpawnAt = Date.now() + nextSpawnDelayMs(cfg); return; } // just enabled — schedule the first one, don't spawn instantly
         if (Date.now() < runtime.nextSpawnAt) return;
         runtime.nextSpawnAt = Date.now() + nextSpawnDelayMs(cfg);
@@ -4132,12 +4145,15 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
 
       // FlagsDex's Catch/Hint buttons live on the spawn message itself
       // (not a time-limited local collector), since a flag can sit
-      // uncaught for a long time — any click just checks the guild's
-      // current runtime.pending state fresh.
+      // uncaught for a long time — any click looks up THIS message's own
+      // pending flag by id, not just "the" guild-wide one, so a spawn-bomb
+      // or an admin force-spawn landing on top of another spawn doesn't
+      // make every earlier message uncatchable.
       if (id === 'flag_catch_btn') {
         if (!interaction.guild) return;
         const runtime = getFlagRuntime(interaction.guild.id);
-        if (!runtime.pending) { await interaction.reply({ content: 'That flag has already been caught (or none is up right now).', ephemeral: true }); return; }
+        const pending = runtime.pendingByMessage.get(interaction.message.id);
+        if (!pending) { await interaction.reply({ content: 'That flag has already been caught (or none is up right now).', ephemeral: true }); return; }
         const modal = new ModalBuilder().setCustomId('flag_catch_modal').setTitle('Catch the flag!')
           .addComponents(new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('guess').setLabel('Country name').setStyle(TextInputStyle.Short).setRequired(true).setMaxLength(60)));
         await interaction.showModal(modal);
@@ -4145,18 +4161,19 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
         try { submitted = await interaction.awaitModalSubmit({ filter: (m) => m.user.id === interaction.user.id, time: 30000 }); }
         catch { return; } // they didn't submit in time — nothing to do
         const guessRaw = submitted.fields.getTextInputValue('guess');
-        const fresh = getFlagRuntime(interaction.guild.id); // re-check — time passed while the modal was open
-        if (!fresh.pending) { await submitted.reply({ content: 'Too slow — that flag was already caught.', ephemeral: true }).catch(() => {}); return; }
+        const fresh = runtime.pendingByMessage.get(interaction.message.id); // re-check — time passed while the modal was open
+        if (!fresh) { await submitted.reply({ content: 'Too slow — that flag was already caught.', ephemeral: true }).catch(() => {}); return; }
         const guess = resolveCountryGuess(guessRaw);
-        if (!guess || guess.code !== fresh.pending.code) { await submitted.reply({ content: '❌ Not quite — give it another go!', ephemeral: true }).catch(() => {}); return; }
-        await catchFlagFromInteraction(submitted, fresh.pending);
+        if (!guess || guess.code !== fresh.code) { await submitted.reply({ content: '❌ Not quite — give it another go!', ephemeral: true }).catch(() => {}); return; }
+        await catchFlagFromInteraction(submitted, fresh);
         return;
       }
       if (id === 'flag_hint_btn') {
         if (!interaction.guild) return;
         const runtime = getFlagRuntime(interaction.guild.id);
-        if (!runtime.pending) { await interaction.reply({ content: 'No flag is up right now.', ephemeral: true }); return; }
-        await interaction.reply({ content: `💡 ${buildFlagHint(runtime.pending)}`, ephemeral: true });
+        const pending = runtime.pendingByMessage.get(interaction.message.id);
+        if (!pending) { await interaction.reply({ content: 'No flag is up right now (this one has already been caught).', ephemeral: true }); return; }
+        await interaction.reply({ content: `💡 ${buildFlagHint(pending)}`, ephemeral: true });
         return;
       }
     }
