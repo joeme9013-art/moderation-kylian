@@ -99,7 +99,7 @@ const GUILD_KEYS = [
   'teams', 'coins', 'lastDaily', 'boosts', 'players', 'cityTeams', 'playerGoals', 'awards', 'liveRanking', 'rankProtectionSaves', 'starPlayersSeeded', 'detentions',
   'jobs', 'jobQuestions', 'jobApplicationsChannelId', 'vacationLogChannelId', 'employees',
   'flagConfig', 'flagCollections', 'flagBlacklist', 'flagFriends', 'flagBlocked', 'flagTradeHistory', 'flagRarity', 'flagPrivate', 'flagAchievements', 'flagGivenCount',
-  'flagEvents', 'flagActiveEvent', 'flagEventHistory', 'flagLuck',
+  'flagEvents', 'flagActiveEvent', 'flagEventHistory', 'flagLuck', 'flagCustom',
 ];
 function newGuildStore() {
   return {
@@ -124,6 +124,7 @@ function newGuildStore() {
     flagActiveEvent: null, // { name, until, startedAt } or null — `until: null` means indefinite (runs until manually stopped)
     flagEventHistory: [], // [{ name, startedAt, endedAt }] — past runs of an event, most recent first (capped), so a finished event is easy to find and start again
     flagLuck: null, // { multiplier: 2|4|8, until, startedAt } or null — `until: null` means indefinite, same convention as flagActiveEvent
+    flagCustom: {}, // code ('custom:<name>') -> { name, code, imageUrl, addedBy, at } — admin-made flags local to this server, behave like historical ones (admin spawn/give only)
   };
 }
 function currentGuildId() { return guildContext.getStore()?.guildId || '__global__'; }
@@ -3030,7 +3031,15 @@ const slashCommands = [
         .addIntegerOption((o) => o.setName('multiplier').setDescription('How much rarer flags get boosted').setRequired(true).addChoices({ name: '2x', value: 2 }, { name: '4x', value: 4 }, { name: '8x', value: 8 }))
         .addIntegerOption((o) => o.setName('minutes').setDescription('How long it lasts — leave blank to run indefinitely').setRequired(false).setMinValue(1)))
       .addSubcommand((s) => s.setName('off').setDescription('Turn off the current Luck boost.'))
-      .addSubcommand((s) => s.setName('status').setDescription('Show whether a Luck boost is active.'))),
+      .addSubcommand((s) => s.setName('status').setDescription('Show whether a Luck boost is active.')))
+    .addSubcommandGroup((g) => g.setName('custom').setDescription('Make your own custom flags, local to this server.')
+      .addSubcommand((s) => s.setName('create').setDescription('Create a custom flag with its own name and image.')
+        .addStringOption((o) => o.setName('name').setDescription('What to call it').setRequired(true).setMaxLength(60))
+        .addAttachmentOption((o) => o.setName('image').setDescription('Upload the flag image').setRequired(false))
+        .addStringOption((o) => o.setName('image_url').setDescription('...or paste a direct image URL instead').setRequired(false).setMaxLength(500)))
+      .addSubcommand((s) => s.setName('list').setDescription('List this server\'s custom flags.'))
+      .addSubcommand((s) => s.setName('delete').setDescription('Delete a custom flag.')
+        .addStringOption((o) => o.setName('name').setDescription('Custom flag to delete').setRequired(true).setAutocomplete(true)))),
 
   new SlashCommandBuilder().setName('flagsdex').setDescription('About FlagsDex, and achievements you can unlock.')
     .addSubcommand((s) => s.setName('about').setDescription('How FlagsDex works and what you can do.'))
@@ -3590,6 +3599,10 @@ function flagImageUrl(code) {
     // embed preview nor @napi-rs/canvas's loadImage can decode directly).
     return h ? `https://commons.wikimedia.org/wiki/Special:FilePath/${encodeURIComponent(h.file)}?width=320` : null;
   }
+  if (typeof code === 'string' && code.startsWith('custom:')) {
+    const c = data.flagCustom[code];
+    return c ? c.imageUrl : null;
+  }
   return cdnFlag(code);
 }
 
@@ -3598,7 +3611,7 @@ function resolveCountryGuess(raw) {
   if (!norm) return null;
   const aliasTarget = FLAG_NAME_ALIASES[norm];
   const targetNorm = aliasTarget ? normalizeGuess(aliasTarget) : norm;
-  return [...COUNTRIES, ...HISTORICAL_FLAGS].find((c) => normalizeGuess(c.name) === targetNorm) || null;
+  return [...COUNTRIES, ...HISTORICAL_FLAGS, ...Object.values(data.flagCustom)].find((c) => normalizeGuess(c.name) === targetNorm) || null;
 }
 
 // Runtime-only spawn state (per guild) — deliberately NOT persisted. This
@@ -3735,7 +3748,10 @@ function statsForInstance(inst) {
 // enough (a few hundred entries) that there's no need to cache it.
 function computeTierRanking() {
   const historicalCodes = HISTORICAL_FLAGS.map((h) => h.code);
-  const countryCodes = [...COUNTRIES]
+  // Custom flags (`/flagsadmin custom create`) sit in the normal weighted
+  // ladder alongside real countries, not the Mythic historical bucket —
+  // only the true historical catalog gets that.
+  const countryCodes = [...COUNTRIES, ...Object.values(data.flagCustom)]
     .sort((a, b) => countryWeight(a.code) - countryWeight(b.code) || a.name.localeCompare(b.name))
     .map((c) => c.code);
   return [...historicalCodes, ...countryCodes];
@@ -3969,7 +3985,12 @@ setInterval(() => {
 }, 20 * 1000);
 
 function flagInstanceLabel(inst) { return `${inst.special ? '✨ ' : ''}${inst.name} (#${inst.id.slice(-5)})`; }
-function findAnyFlagByName(name) { return COUNTRIES.find((c) => c.name === name) || HISTORICAL_FLAGS.find((c) => c.name === name) || null; }
+function findAnyFlagByName(name) {
+  return COUNTRIES.find((c) => c.name === name)
+    || HISTORICAL_FLAGS.find((c) => c.name === name)
+    || Object.values(data.flagCustom).find((c) => c.name === name)
+    || null;
+}
 function tradeEmbed(session) {
   const sideText = (items) => (items.length ? items.map((i) => `${i.special ? '✨ ' : ''}${i.name}`).join('\n') : '_nothing yet_');
   return new EmbedBuilder().setTitle('🔄 Flag Trade').setColor(0xe67e22).addFields(
@@ -4109,9 +4130,11 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
       }
       if (focused.name === 'country' && ['flags', 'trade', 'flagsadmin'].includes(interaction.commandName)) {
         const q = focused.value.toLowerCase();
-        // /flagsadmin can also force-spawn/give the historical catalog — everyone else only ever deals in real countries.
-        const pool = interaction.commandName === 'flagsadmin' ? [...COUNTRIES, ...HISTORICAL_FLAGS.map((h) => ({ name: `🏺 ${h.name}` }))] : COUNTRIES;
-        await interaction.respond(pool.filter((c) => c.name.toLowerCase().includes(q)).slice(0, 25).map((c) => ({ name: c.name, value: c.name.replace('🏺 ', '') })));
+        // /flagsadmin can also force-spawn/give the historical catalog and any custom flags — everyone else only ever deals in real countries.
+        const pool = interaction.commandName === 'flagsadmin'
+          ? [...COUNTRIES, ...HISTORICAL_FLAGS.map((h) => ({ name: `🏺 ${h.name}` })), ...Object.values(data.flagCustom).map((c) => ({ name: `🎨 ${c.name}` }))]
+          : COUNTRIES;
+        await interaction.respond(pool.filter((c) => c.name.toLowerCase().includes(q)).slice(0, 25).map((c) => ({ name: c.name, value: c.name.replace('🏺 ', '').replace('🎨 ', '') })));
         return;
       }
       if (focused.name === 'flag' && ['flags', 'trade', 'flagsadmin'].includes(interaction.commandName)) {
@@ -4124,6 +4147,24 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
         return;
       }
       if (focused.name === 'name' && interaction.commandName === 'flagsadmin' && interaction.options.getSubcommandGroup(false) === 'event') {
+        const q = focused.value.toLowerCase();
+        const matches = Object.keys(data.flagEvents).filter((n) => n.toLowerCase().includes(q)).slice(0, 25).map((n) => ({ name: n, value: n }));
+        await interaction.respond(matches);
+        return;
+      }
+      if (focused.name === 'name' && interaction.commandName === 'flagsadmin' && interaction.options.getSubcommandGroup(false) === 'custom') {
+        const q = focused.value.toLowerCase();
+        const matches = Object.values(data.flagCustom).filter((c) => c.name.toLowerCase().includes(q)).slice(0, 25).map((c) => ({ name: c.name, value: c.name }));
+        await interaction.respond(matches);
+        return;
+      }
+      // `/flagsadmin spawn`'s `event` option — this never had an
+      // autocomplete handler, so Discord always showed an empty dropdown
+      // and typing a saved event's name by hand had to match the stored
+      // key exactly (case/spacing and all) or it failed with "No saved
+      // event called ...", which is why a genuinely-saved event looked
+      // like it didn't exist.
+      if (focused.name === 'event' && interaction.commandName === 'flagsadmin' && interaction.options.getSubcommand(false) === 'spawn') {
         const q = focused.value.toLowerCase();
         const matches = Object.keys(data.flagEvents).filter((n) => n.toLowerCase().includes(q)).slice(0, 25).map((n) => ({ name: n, value: n }));
         await interaction.respond(matches);
@@ -4224,6 +4265,9 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
           '            no time limit at all)\n' +
           '/flagsadmin luck set/off/status (2x/4x/8x Luck boosts — make\n' +
           '            rarer flags noticeably more likely to spawn)\n' +
+          '/flagsadmin custom create/list/delete (make your own flag with\n' +
+          '            a name and image, local to this server — behaves\n' +
+          '            like a historical flag: admin spawn/give only)\n' +
           '/flagsdex about/achievements/rarities (how it works,\n' +
           '            unlockables, and rarity tiers from rarest to most\n' +
           '            common — rarer & shiny & event flags are worth more)\n' +
@@ -5441,6 +5485,41 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
         }
       }
 
+      if (group === 'custom') {
+        if (sub === 'create') {
+          const flagName = interaction.options.getString('name').trim();
+          const attachment = interaction.options.getAttachment('image');
+          const urlOpt = interaction.options.getString('image_url');
+          const imageUrl = attachment?.url || urlOpt;
+          if (!imageUrl) { await interaction.reply({ content: 'Attach an image or give an `image_url` — need one or the other.', ephemeral: true }); return; }
+          if (attachment && attachment.contentType && !attachment.contentType.startsWith('image/')) { await interaction.reply({ content: 'That attachment doesn\'t look like an image.', ephemeral: true }); return; }
+          if (findAnyFlagByName(flagName)) { await interaction.reply({ content: `"${flagName}" already names a flag (built-in or custom) — pick a different name.`, ephemeral: true }); return; }
+          const code = `custom:${flagName}`;
+          data.flagCustom[code] = { name: flagName, code, imageUrl, addedBy: interaction.user.id, at: Date.now() };
+          saveData(data);
+          const embed = new EmbedBuilder().setTitle(`🎨 Custom flag created: ${flagName}`).setColor(0x9b59b6).setImage(imageUrl)
+            .setDescription('It behaves like a historical flag — it won\'t spawn on its own, but you can force-spawn or give it anytime, add it to an event\'s flag list, and anyone can still catch, trade, redeem, favorite, etc. it like any other flag.');
+          await interaction.reply({ embeds: [embed] });
+          return;
+        }
+        if (sub === 'list') {
+          const customs = Object.values(data.flagCustom);
+          if (!customs.length) { await interaction.reply({ content: 'No custom flags yet — make one with `/flagsadmin custom create`.', ephemeral: true }); return; }
+          const lines = customs.map((c) => `🎨 **${c.name}** — added by <@${c.addedBy}> <t:${Math.floor(c.at / 1000)}:R>`);
+          await interaction.reply({ content: `**Custom flags (${customs.length}):**\n${lines.join('\n')}`, allowedMentions: { parse: [] } });
+          return;
+        }
+        if (sub === 'delete') {
+          const flagName = interaction.options.getString('name').trim();
+          const code = `custom:${flagName}`;
+          if (!data.flagCustom[code]) { await interaction.reply({ content: `No custom flag called "${flagName}".`, ephemeral: true }); return; }
+          delete data.flagCustom[code];
+          saveData(data);
+          await interaction.reply({ content: `🗑️ Deleted custom flag **${flagName}**. (Copies already caught are untouched, but it can no longer be force-spawned/given.)` });
+          return;
+        }
+      }
+
       if (group === 'blacklist') {
         const target = interaction.options.getUser('user');
         if (sub === 'add') {
@@ -5474,14 +5553,19 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
         let forcedEventTag = null;
         if (eventName) {
           // Reuse a saved event's pool/flavor for an on-demand spawn without
-          // needing to formally `/flagsadmin event start` it first.
-          const tmpl = data.flagEvents[eventName];
-          if (!tmpl) { await interaction.reply({ content: `No saved event called "${eventName}". Create one first with \`/flagsadmin event create\`.`, ephemeral: true }); return; }
+          // needing to formally `/flagsadmin event start` it first. Resolve
+          // the name case/whitespace-insensitively — the autocomplete
+          // dropdown always gives an exact match, but if it was typed by
+          // hand instead, a stray space or different casing shouldn't make
+          // a genuinely-saved event look like it doesn't exist.
+          const realName = Object.keys(data.flagEvents).find((n) => n.toLowerCase() === eventName.trim().toLowerCase());
+          const tmpl = realName ? data.flagEvents[realName] : null;
+          if (!tmpl) { await interaction.reply({ content: `No saved event called "${eventName}". Check \`/flagsadmin event list\` for the exact saved name, or create one with \`/flagsadmin event create\`.`, ephemeral: true }); return; }
           const pool = tmpl.names.length ? tmpl.names.map((n) => findAnyFlagByName(n)).filter(Boolean) : COUNTRIES;
-          if (!pool.length) { await interaction.reply({ content: `Event **${eventName}** has no valid flags to pull from.`, ephemeral: true }); return; }
+          if (!pool.length) { await interaction.reply({ content: `Event **${realName}** has no valid flags to pull from.`, ephemeral: true }); return; }
           forced = countryName ? findAnyFlagByName(countryName) : pool[Math.floor(Math.random() * pool.length)];
           if (!forced) { await interaction.reply({ content: `Couldn't find a country or historical flag named "${countryName}".`, ephemeral: true }); return; }
-          forcedEventTag = eventName;
+          forcedEventTag = realName;
         } else if (countryName) {
           forced = findAnyFlagByName(countryName);
           if (!forced) { await interaction.reply({ content: `Couldn't find a country or historical flag named "${countryName}".`, ephemeral: true }); return; }
