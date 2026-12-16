@@ -4216,10 +4216,14 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
           '/collector settings/info, /collector friend, /collector block\n' +
           '/flagsconfig (admins: set up the FlagsDex spawn channel)\n' +
           '/flagsadmin (admins: spawn/give any flag incl. historical\n' +
-          '            ones, blacklist, rarity, lockdown, events, etc.)\n' +
+          '            ones — optionally tagged shiny and/or with a saved\n' +
+          '            event — blacklist, rarity, lockdown, events, etc.)\n' +
           '/flagsadmin event create/start/stop/list/history/delete\n' +
-          '            (reusable, rare bonus-flag events — run them for\n' +
-          '            as long as you want, or with no time limit at all)\n' +
+          '            (reusable, rare bonus-flag events, any flag list or\n' +
+          '            wildcard — run them as long as you want, or with\n' +
+          '            no time limit at all)\n' +
+          '/flagsadmin luck set/off/status (2x/4x/8x Luck boosts — make\n' +
+          '            rarer flags noticeably more likely to spawn)\n' +
           '/flagsdex about/achievements/rarities (how it works,\n' +
           '            unlockables, and rarity tiers from rarest to most\n' +
           '            common — rarer & shiny & event flags are worth more)\n' +
