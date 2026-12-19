@@ -509,12 +509,23 @@ const HISTORICAL_FLAGS = [
   { name: 'Kingdom of Sikkim', file: 'Flag of Sikkim (1877-1914; 1962-1967).svg' },
 ].map((h) => ({ name: h.name, code: `hist:${h.name}`, file: h.file, historical: true }));
 
+// Prismatic — a secret, higher-than-Mythic tier: 3 one-of-a-kind flags that
+// CAN spawn naturally (unlike the historical catalog above), just at an
+// astronomically low rate (see PRISMATIC_SPAWN_CHANCE in pickRandomCountry).
+// Real, freely-licensed Wikimedia Commons photos, picked for the theme.
+const PRISMATIC_FLAGS = [
+  { name: 'Prismatic Flag', file: 'Dispersive Prism Illustration by Spigget.jpg' },
+  { name: 'Rainbow Flag', file: 'Double Rainbow near Verona Italy.jpg' },
+  { name: 'Prismatic Rainbow', file: 'Linear visible spectrum.svg' },
+].map((h) => ({ name: h.name, code: `prism:${h.name}`, file: h.file, prismatic: true }));
+
 function flagImageUrl(code) {
-  if (typeof code === 'string' && code.startsWith('hist:')) {
-    const h = HISTORICAL_FLAGS.find((x) => x.code === code);
+  if (typeof code === 'string' && (code.startsWith('hist:') || code.startsWith('prism:'))) {
+    const h = (code.startsWith('hist:') ? HISTORICAL_FLAGS : PRISMATIC_FLAGS).find((x) => x.code === code);
     // ?width=320 asks MediaWiki's FilePath redirect for a rendered PNG at
-    // that size (these source files are .svg, which neither Discord's
-    // embed preview nor @napi-rs/canvas's loadImage can decode directly).
+    // that size (some of these source files are .svg, which neither
+    // Discord's embed preview nor @napi-rs/canvas's loadImage can decode
+    // directly).
     return h ? `https://commons.wikimedia.org/wiki/Special:FilePath/${encodeURIComponent(h.file)}?width=320` : null;
   }
   if (typeof code === 'string' && code.startsWith('custom:')) {
@@ -529,7 +540,7 @@ function resolveCountryGuess(raw) {
   if (!norm) return null;
   const aliasTarget = FLAG_NAME_ALIASES[norm];
   const targetNorm = aliasTarget ? normalizeGuess(aliasTarget) : norm;
-  return [...COUNTRIES, ...HISTORICAL_FLAGS, ...Object.values(data.flagCustom)].find((c) => normalizeGuess(c.name) === targetNorm) || null;
+  return [...COUNTRIES, ...HISTORICAL_FLAGS, ...PRISMATIC_FLAGS, ...Object.values(data.flagCustom)].find((c) => normalizeGuess(c.name) === targetNorm) || null;
 }
 
 // Runtime-only spawn state (per guild) — deliberately NOT persisted. This
@@ -547,8 +558,13 @@ function resolveCountryGuess(raw) {
 // message now tracks its own pending flag independently.
 const flagRuntime = new Map();
 function getFlagRuntime(guildId) {
-  if (!flagRuntime.has(guildId)) flagRuntime.set(guildId, { pendingByMessage: new Map(), nextSpawnAt: 0 });
+  if (!flagRuntime.has(guildId)) flagRuntime.set(guildId, { pendingByMessage: new Map(), nextSpawnAt: 0, nextEasterEggAt: nextEasterEggDelayMs() + Date.now() });
   return flagRuntime.get(guildId);
+}
+// Easter eggs fire roughly every 2-4 hours per server — "spawn every idk 2
+// hours or more" — independent of the normal natural-spawn timer.
+function nextEasterEggDelayMs() {
+  return (2 + Math.random() * 2) * 60 * 60 * 1000;
 }
 // Random delay in ms until the next spawn, per the server's configured
 // minMinutes-maxMinutes window (default 10-15 minutes).
@@ -596,6 +612,12 @@ const RARITY_TIERS = [
   { name: 'Common', emoji: '⚪', minWeight: 31, maxWeight: Infinity, value: 2, pct: 50, hp: [150, 400], atk: [150, 500] },
 ];
 const HISTORICAL_TIER = { name: 'Mythic', emoji: '🏺', minWeight: 0, maxWeight: 0, value: 220, hp: [4000, 6000], atk: [4000, 6000] };
+// Prismatic sits above even Mythic — the 3 flags in PRISMATIC_FLAGS above.
+// Unlike historical flags, these CAN spawn naturally (see
+// PRISMATIC_SPAWN_CHANCE in pickRandomCountry below), just unbelievably
+// rarely, so finding one in the wild is a genuine, bragworthy event.
+const PRISMATIC_TIER = { name: 'Prismatic', emoji: '🌈', minWeight: -1, maxWeight: -1, value: 4500, hp: [4000, 6000], atk: [6000, 9000] };
+const PRISMATIC_SPAWN_CHANCE = 0.000001; // 0.0001% per natural spawn roll
 
 // Out of the box (before any admin touches `/flagsadmin rarity`), weight
 // isn't flat — it's a deterministic pyramid distribution driven by each
@@ -619,19 +641,22 @@ function defaultWeightFor(code) {
 }
 function countryWeight(code) { return Math.max(1, data.flagRarity[code] ?? defaultWeightFor(code)); }
 function rarityTierFor(code) {
+  if (typeof code === 'string' && code.startsWith('prism:')) return PRISMATIC_TIER;
   if (typeof code === 'string' && code.startsWith('hist:')) return HISTORICAL_TIER;
   const w = countryWeight(code);
   return RARITY_TIERS.find((t) => w >= t.minWeight && w <= t.maxWeight) || RARITY_TIERS[RARITY_TIERS.length - 1];
 }
 // How much a caught instance is "worth" — its tier's base value, tripled
-// for a shiny catch and doubled again if it came from a running event
-// (so an event-sourced catch — "Tanzania, from the Christmas event" — is
-// worth noticeably more than an ordinary one of the same country).
+// for a shiny catch, doubled again if it came from a running event (so an
+// event-sourced catch — "Tanzania, from the Christmas event" — is worth
+// noticeably more than an ordinary one of the same country), and doubled
+// again on top of that for an Easter egg catch.
 function flagValue(inst) {
   const tier = rarityTierFor(inst.code);
   let value = tier.value;
   if (inst.special) value *= 3;
   if (inst.fromEvent) value *= 2;
+  if (inst.easterEgg) value *= 2;
   return Math.round(value);
 }
 
@@ -654,17 +679,46 @@ function statsForInstance(inst) {
   let mult = 1;
   if (inst.special) mult *= 1.2;
   if (inst.fromEvent) mult *= 1.1;
+  if (inst.easterEgg) mult *= 1.15;
   return { hp: Math.round(base.hp * mult), atk: Math.round(base.atk * mult) };
+}
+
+// Every flag has its own flavor special ability — deterministic per code
+// (like base stats), so the same country/flag always rolls the same
+// ability. These are flavor text alongside the HP/Attack stats; there's no
+// battle engine resolving fights with them yet, just a Pokédex-style card.
+const SPECIAL_ABILITIES = [
+  { emoji: '⚡', name: 'Surge Strike', desc: 'Opens the fight with a burst of extra damage.' },
+  { emoji: '🛡️', name: 'Iron Guard', desc: 'Shrugs off the first hit it takes almost entirely.' },
+  { emoji: '🔥', name: 'Scorch', desc: 'Leaves lingering burn damage on whatever it hits.' },
+  { emoji: '❄️', name: 'Deep Freeze', desc: 'Has a chance to freeze the opponent solid, skipping their turn.' },
+  { emoji: '🌪️', name: 'Gale Force', desc: 'Always strikes first, no matter the stats.' },
+  { emoji: '🩹', name: 'Second Wind', desc: 'Heals a chunk of HP back once per fight.' },
+  { emoji: '🎯', name: 'Dead Aim', desc: 'Never misses.' },
+  { emoji: '💥', name: 'Overclock', desc: 'Every third hit lands as a critical.' },
+  { emoji: '🌑', name: 'Shadow Step', desc: 'Has a chance to dodge an incoming attack entirely.' },
+  { emoji: '🔗', name: 'Binding Chains', desc: 'Weakens the opponent\'s attack for the rest of the fight.' },
+  { emoji: '🧬', name: 'Adaptive Plating', desc: 'Gets tougher the longer the fight drags on.' },
+  { emoji: '🌊', name: 'Riptide', desc: 'Hits twice in a row, back to back.' },
+  { emoji: '🕯️', name: 'Last Stand', desc: 'Deals far more damage the lower its own HP gets.' },
+  { emoji: '🧲', name: 'Drain Touch', desc: 'Heals itself for a portion of the damage it deals.' },
+  { emoji: '🌈', name: 'Prism Burst', desc: 'Unleashes every element at once in a single dazzling hit.' },
+];
+function abilityForCode(code) {
+  const h = hashString(`${code}:ability`);
+  return SPECIAL_ABILITIES[h % SPECIAL_ABILITIES.length];
 }
 
 // Every single catchable flag also gets its own numbered rank — T1 is the
 // single rarest flag in the whole dex, T<total> the single most common —
-// on top of (not instead of) the 6 named tiers above. Historical flags
-// are rarer than any normal country (they never spawn on their own), so
-// they always take the lowest numbers; the rest are ranked by spawn
-// weight, rarest (lowest weight) first. Recomputed on demand — cheap
-// enough (a few hundred entries) that there's no need to cache it.
+// on top of (not instead of) the named tiers above. The 3 Prismatic flags
+// are rarer than anything else (T1-T3), then historical flags (rarer than
+// any normal country since they never spawn on their own), then the rest
+// ranked by spawn weight, rarest (lowest weight) first. Recomputed on
+// demand — cheap enough (a few hundred entries) that there's no need to
+// cache it.
 function computeTierRanking() {
+  const prismaticCodes = PRISMATIC_FLAGS.map((h) => h.code);
   const historicalCodes = HISTORICAL_FLAGS.map((h) => h.code);
   // Custom flags (`/flagsadmin custom create`) sit in the normal weighted
   // ladder alongside real countries, not the Mythic historical bucket —
@@ -672,7 +726,7 @@ function computeTierRanking() {
   const countryCodes = [...COUNTRIES, ...Object.values(data.flagCustom)]
     .sort((a, b) => countryWeight(a.code) - countryWeight(b.code) || a.name.localeCompare(b.name))
     .map((c) => c.code);
-  return [...historicalCodes, ...countryCodes];
+  return [...prismaticCodes, ...historicalCodes, ...countryCodes];
 }
 function tierRankFor(code) {
   const ranking = computeTierRanking();
@@ -693,6 +747,13 @@ function currentLuckMultiplier() {
 }
 
 function pickRandomCountry() {
+  // Prismatic flags are the rarest thing in the game by a wide margin —
+  // roll for them first, before events or the normal weighted pool, so
+  // nothing else can crowd out their ~0.0001% chance per natural spawn.
+  if (Math.random() < PRISMATIC_SPAWN_CHANCE) {
+    const picked = PRISMATIC_FLAGS[Math.floor(Math.random() * PRISMATIC_FLAGS.length)];
+    return { ...picked }; // shallow copy — never mutate the shared catalog entry
+  }
   // A running event only RARELY supplies the spawn (its own `chance`, e.g.
   // 15%) — the rest of the time spawning falls through to the normal
   // weighted pool below, exactly like real Ballsdex's limited-event balls.
@@ -760,7 +821,7 @@ function buildFlagHint(pending) {
   return `Starts with **${pending.name.trim()[0].toUpperCase()}**, ${letters} letters${words > 1 ? ` across ${words} words` : ''}.`;
 }
 
-async function spawnFlag(guild, channelId, forcedCountry, forcedSpecial) {
+async function spawnFlag(guild, channelId, forcedCountry, forcedSpecial, isEasterEgg) {
   const channel = guild.channels.cache.get(channelId);
   if (!channel?.isTextBased?.()) return;
   const country = forcedCountry || pickRandomCountry();
@@ -771,7 +832,8 @@ async function spawnFlag(guild, channelId, forcedCountry, forcedSpecial) {
     const tmpl = data.flagEvents[country.fromEvent];
     eventLine = `\n📅 Part of the **${country.fromEvent}** event — worth more!${tmpl?.flavor ? ` _${tmpl.flavor}_` : ''}`;
   }
-  const embed = new EmbedBuilder().setTitle('🌍 A wild flag appeared!').setDescription(tipLine + eventLine).setColor(0x2ecc71).setImage('attachment://flag.png');
+  if (isEasterEgg) eventLine += '\n🥚 A secret **Easter egg** flag — worth double!';
+  const embed = new EmbedBuilder().setTitle(isEasterEgg ? '🥚 A secret Easter egg flag appeared!' : '🌍 A wild flag appeared!').setDescription(tipLine + eventLine).setColor(isEasterEgg ? 0xe67e22 : 0x2ecc71).setImage('attachment://flag.png');
   let files = [];
   const pixelated = await renderPixelatedFlag(country.code);
   if (pixelated) {
@@ -781,7 +843,7 @@ async function spawnFlag(guild, channelId, forcedCountry, forcedSpecial) {
   }
   const msg = await channel.send({ embeds: [embed], files, components: [flagSpawnButtonsRow()] }).catch(() => null);
   if (!msg) return;
-  getFlagRuntime(guild.id).pendingByMessage.set(msg.id, { code: country.code, name: country.name, special, fromEvent: country.fromEvent || null, messageId: msg.id, channelId, spawnedAt: Date.now() });
+  getFlagRuntime(guild.id).pendingByMessage.set(msg.id, { code: country.code, name: country.name, special, fromEvent: country.fromEvent || null, easterEgg: !!isEasterEgg, messageId: msg.id, channelId, spawnedAt: Date.now() });
 }
 
 // Core catch logic, shared by both catch paths (typing the name in chat, or
@@ -794,7 +856,7 @@ async function finalizeCatch(guildId, user, pending) {
   runtime.pendingByMessage.delete(pending.messageId);
   const uid = user.id;
   const list = (data.flagCollections[uid] ??= []);
-  const instance = { id: `f_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`, code: pending.code, name: pending.name, special: pending.special, fromEvent: pending.fromEvent || null, caughtAt: Date.now(), favorite: false };
+  const instance = { id: `f_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`, code: pending.code, name: pending.name, special: pending.special, fromEvent: pending.fromEvent || null, easterEgg: pending.easterEgg || false, caughtAt: Date.now(), favorite: false };
   list.push(instance);
   const newlyUnlocked = checkAchievements(uid);
   saveData(data);
@@ -804,8 +866,9 @@ async function finalizeCatch(guildId, user, pending) {
   const lines = [pending.special ? 'A **shiny** catch — lucky!' : 'Added to their collection.'];
   lines.push(`${tier.emoji} **${tier.name}** — worth **${value}**.`);
   if (instance.fromEvent) lines.push(`📅 From the **${instance.fromEvent}** event!${tmpl?.flavor ? ` _${tmpl.flavor}_` : ''}`);
-  const embed = new EmbedBuilder().setTitle(`${pending.special ? '✨ ' : ''}${user.username} caught ${pending.name}!`)
-    .setThumbnail(flagImageUrl(pending.code)).setColor(pending.special ? 0xf1c40f : 0x3498db)
+  if (instance.easterEgg) lines.push('🥚 A secret **Easter egg** catch — worth double!');
+  const embed = new EmbedBuilder().setTitle(`${pending.special ? '✨ ' : ''}${pending.easterEgg ? '🥚 ' : ''}${user.username} caught ${pending.name}!`)
+    .setThumbnail(flagImageUrl(pending.code)).setColor(pending.special ? 0xf1c40f : (pending.easterEgg ? 0xe67e22 : 0x3498db))
     .setDescription(lines.join('\n'));
   return { embed, newlyUnlocked };
 }
@@ -892,6 +955,17 @@ setInterval(() => {
         const cfg = data.flagConfig;
         if (!cfg.enabled || !cfg.channelId || cfg.lockdown) return;
         const runtime = getFlagRuntime(guild.id);
+        // Easter eggs run on their own ~2-4 hour timer, independent of the
+        // normal natural-spawn cooldown — they can land even while another
+        // flag is still sitting out there uncaught, same as an admin force-spawn.
+        if (!runtime.nextEasterEggAt) runtime.nextEasterEggAt = Date.now() + nextEasterEggDelayMs();
+        if (Date.now() >= runtime.nextEasterEggAt) {
+          runtime.nextEasterEggAt = Date.now() + nextEasterEggDelayMs();
+          const picked = PRISMATIC_FLAGS.length && Math.random() < 0.1
+            ? { ...PRISMATIC_FLAGS[Math.floor(Math.random() * PRISMATIC_FLAGS.length)] }
+            : null;
+          await spawnFlag(guild, cfg.channelId, picked, undefined, true);
+        }
         if (runtime.pendingByMessage.size) return; // don't let natural spawning pile more on top of an uncaught flag (an admin force-spawn can still do that on purpose)
         if (!runtime.nextSpawnAt) { runtime.nextSpawnAt = Date.now() + nextSpawnDelayMs(cfg); return; } // just enabled — schedule the first one, don't spawn instantly
         if (Date.now() < runtime.nextSpawnAt) return;
@@ -902,10 +976,11 @@ setInterval(() => {
   }
 }, 20 * 1000);
 
-function flagInstanceLabel(inst) { return `${inst.special ? '✨ ' : ''}${inst.name} (#${inst.id.slice(-5)})`; }
+function flagInstanceLabel(inst) { return `${inst.special ? '✨ ' : ''}${inst.easterEgg ? '🥚 ' : ''}${inst.name} (#${inst.id.slice(-5)})`; }
 function findAnyFlagByName(name) {
   return COUNTRIES.find((c) => c.name === name)
     || HISTORICAL_FLAGS.find((c) => c.name === name)
+    || PRISMATIC_FLAGS.find((c) => c.name === name)
     || Object.values(data.flagCustom).find((c) => c.name === name)
     || null;
 }
@@ -1132,6 +1207,11 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
           '/flagsdex about/achievements/rarities (how it works,\n' +
           '            unlockables, and rarity tiers from rarest to most\n' +
           '            common — rarer & shiny & event flags are worth more)\n' +
+          '🌈 Prismatic flags (3 of them) can spawn naturally at an\n' +
+          '            astronomically low rate, and 🥚 Easter egg flags\n' +
+          '            show up on their own every couple of hours — both\n' +
+          '            worth extra. Every flag has its own special ability,\n' +
+          '            and /flags info is now public for everyone to see.\n' +
           '```',
       });
       return;
@@ -1166,18 +1246,22 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
         const tier = rarityTierFor(inst.code);
         const { rank, total } = tierRankFor(inst.code);
         const stats = statsForInstance(inst);
-        const embed = new EmbedBuilder().setTitle(`${inst.special ? '✨ ' : ''}${inst.name}`).setColor(inst.special ? 0xf1c40f : 0x3498db)
+        const ability = abilityForCode(inst.code);
+        const embed = new EmbedBuilder().setTitle(`${inst.special ? '✨ ' : ''}${inst.easterEgg ? '🥚 ' : ''}${inst.name}`).setColor(inst.special ? 0xf1c40f : 0x3498db)
           .setThumbnail(flagImageUrl(inst.code)).addFields(
             { name: 'Rarity', value: `${tier.emoji} ${tier.name} (T${rank}/T${total})`, inline: true },
             { name: 'Worth', value: `${flagValue(inst)}`, inline: true },
             { name: 'Caught', value: `<t:${Math.floor(inst.caughtAt / 1000)}:R>`, inline: true },
             { name: '❤️ HP', value: `${stats.hp}`, inline: true },
             { name: '⚔️ Attack', value: `${stats.atk}`, inline: true },
+            { name: `${ability.emoji} Ability`, value: `**${ability.name}** — ${ability.desc}`, inline: false },
             { name: 'Favorite', value: inst.favorite ? 'Yes ⭐' : 'No', inline: true },
-            { name: 'From event', value: inst.fromEvent ? `📅 ${inst.fromEvent}` : '—', inline: true },
+            { name: 'From event', value: inst.fromEvent ? `📅 ${inst.fromEvent}` : (inst.easterEgg ? '🥚 Easter egg' : '—'), inline: true },
             { name: 'ID', value: `#${inst.id.slice(-5)}`, inline: true },
           );
-        await interaction.reply({ embeds: [embed], ephemeral: true });
+        // Shown openly, not ephemerally — a card is something to show off, not
+        // a private detail only the owner can see.
+        await interaction.reply({ embeds: [embed] });
         return;
       }
 
@@ -1816,16 +1900,19 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
           const tier = rarityTierFor(inst.code);
           const { rank, total } = tierRankFor(inst.code);
           const stats = statsForInstance(inst);
-          const embed = new EmbedBuilder().setTitle(`${inst.special ? '✨ ' : ''}${inst.name}`).setColor(inst.special ? 0xf1c40f : 0x3498db)
+          const ability = abilityForCode(inst.code);
+          const embed = new EmbedBuilder().setTitle(`${inst.special ? '✨ ' : ''}${inst.easterEgg ? '🥚 ' : ''}${inst.name}`).setColor(inst.special ? 0xf1c40f : 0x3498db)
             .setThumbnail(flagImageUrl(inst.code)).addFields(
               { name: 'Owner', value: `<@${target.id}>`, inline: true },
               { name: 'Rarity', value: `${tier.emoji} ${tier.name} T${rank}/T${total} (worth ${flagValue(inst)})`, inline: true },
               { name: 'Caught', value: `<t:${Math.floor(inst.caughtAt / 1000)}:R>`, inline: true },
               { name: '❤️ HP / ⚔️ Attack', value: `${stats.hp} / ${stats.atk}`, inline: true },
-              { name: 'From event', value: inst.fromEvent ? `📅 ${inst.fromEvent}` : '—', inline: true },
+              { name: `${ability.emoji} Ability`, value: `**${ability.name}** — ${ability.desc}`, inline: false },
+              { name: 'From event', value: inst.fromEvent ? `📅 ${inst.fromEvent}` : (inst.easterEgg ? '🥚 Easter egg' : '—'), inline: true },
               { name: 'ID', value: `#${inst.id.slice(-5)}`, inline: true },
             );
-          await interaction.reply({ embeds: [embed], ephemeral: true, allowedMentions: { parse: [] } });
+          // Public on purpose — showing off a card is the point.
+          await interaction.reply({ embeds: [embed], allowedMentions: { parse: [] } });
           return;
         }
         const [removed] = list.splice(idx, 1);
@@ -1929,6 +2016,9 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
             '**Player commands:** `/flags`, `/trade`, `/collector`, `/flagsdex achievements`\n' +
             '**Admin commands:** `/flagsconfig`, `/flagsadmin` (incl. `/flagsadmin event` for reusable, rare bonus-flag events)\n\n' +
             `There are **${COUNTRIES.length}** catchable countries, plus rare 🏺 historical flags admins can force-spawn or give, and a small chance any catch comes out ✨ shiny.\n` +
+            `🌈 **Prismatic** flags (${PRISMATIC_FLAGS.length} of them) can spawn naturally too — but the odds are astronomically low (about **${(PRISMATIC_SPAWN_CHANCE * 100).toFixed(6)}%** per spawn).\n` +
+            `🥚 Keep an eye out for **Easter egg** flags — they show up on their own every couple of hours and are worth double.\n` +
+            "Every flag has its own flavor **special ability** — check `/flags info` on one to see it, shown publicly so everyone in the channel can admire your pull.\n" +
             `**${ACHIEVEMENTS.length}** achievements to unlock — check \`/flagsdex achievements\`.`
           );
         await interaction.reply({ embeds: [embed] });
@@ -1950,15 +2040,18 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
           const g = groups.find((x) => x.tier === t);
           if (g) g.names.push(c.name);
         }
-        const lines = [`🏺 **Mythic (Historical)** — worth **${HISTORICAL_TIER.value}**. ${HISTORICAL_FLAGS.length} flags, admin-only (never spawn naturally — see \`/flagsadmin spawn\`/\`give\`).`];
+        const lines = [
+          `🌈 **${PRISMATIC_TIER.name}** — worth **${PRISMATIC_TIER.value}**. ${PRISMATIC_FLAGS.length} flags: ${PRISMATIC_FLAGS.map((f) => f.name).join(', ')}. Can spawn naturally, but the odds are about **${(PRISMATIC_SPAWN_CHANCE * 100).toFixed(6)}%** per spawn — by far the rarest thing in the game.`,
+          `🏺 **Mythic (Historical)** — worth **${HISTORICAL_TIER.value}**. ${HISTORICAL_FLAGS.length} flags, admin-only (never spawn naturally — see \`/flagsadmin spawn\`/\`give\`).`,
+        ];
         for (const g of groups) {
           if (!g.names.length) continue;
           const shown = g.names.slice(0, 12).join(', ');
           lines.push(`${g.tier.emoji} **${g.tier.name}** — worth **${g.tier.value}**. ${g.names.length} flag(s): ${shown}${g.names.length > 12 ? `, +${g.names.length - 12} more` : ''}`);
         }
-        const rankTotal = HISTORICAL_FLAGS.length + COUNTRIES.length;
+        const rankTotal = PRISMATIC_FLAGS.length + HISTORICAL_FLAGS.length + COUNTRIES.length;
         const embed = new EmbedBuilder().setTitle('🌍 FlagsDex rarity tiers — rarest to most common').setColor(0x9b59b6)
-          .setDescription(`${lines.join('\n\n')}\n\nEvery flag also has its own numbered rank, **T1** (the single rarest) through **T${rankTotal}** (the single most common) — check \`/flags info\` on any of yours to see its exact rank.\n✨ Shiny triples a flag's worth, and catching one during an event doubles it again.\n🔁 Got duplicates? \`/flags redeem\` trades some in for a rarer one.`);
+          .setDescription(`${lines.join('\n\n')}\n\nEvery flag also has its own numbered rank, **T1** (the single rarest) through **T${rankTotal}** (the single most common) — check \`/flags info\` on any of yours to see its exact rank.\n✨ Shiny triples a flag's worth, catching one during an event doubles it again, and 🥚 Easter eggs (which fire on their own every couple of hours) also double it.\n🔁 Got duplicates? \`/flags redeem\` trades some in for a rarer one.`);
         await interaction.reply({ embeds: [embed] });
         return;
       }
