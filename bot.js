@@ -409,7 +409,9 @@ const slashCommands = [
     .addSubcommand((s) => s.setName('about').setDescription('How FlagsDex works and what you can do.'))
     .addSubcommand((s) => s.setName('achievements').setDescription('View your (or someone else\'s) unlocked achievements.')
       .addUserOption((o) => o.setName('user').setDescription('Whose achievements to view').setRequired(false)))
-    .addSubcommand((s) => s.setName('rarities').setDescription('See every rarity tier, from rarest to most common.')),
+    .addSubcommand((s) => s.setName('rarities').setDescription('See every rarity tier, from rarest to most common.'))
+    .addSubcommand((s) => s.setName('ranking').setDescription('List every flag ranked rarest (1st) to most common.')
+      .addIntegerOption((o) => o.setName('page').setDescription('Page number (25 per page)').setRequired(false).setMinValue(1))),
 ].map((c) => c.toJSON());
 
 const rest = new REST({ version: '10' }).setToken(process.env.BOT_TOKEN);
@@ -509,14 +511,15 @@ const HISTORICAL_FLAGS = [
   { name: 'Kingdom of Sikkim', file: 'Flag of Sikkim (1877-1914; 1962-1967).svg' },
 ].map((h) => ({ name: h.name, code: `hist:${h.name}`, file: h.file, historical: true }));
 
-// Prismatic — a secret, higher-than-Mythic tier: 3 one-of-a-kind flags that
-// CAN spawn naturally (unlike the historical catalog above), just at an
-// astronomically low rate (see PRISMATIC_SPAWN_CHANCE in pickRandomCountry).
-// Real, freely-licensed Wikimedia Commons photos, picked for the theme.
+// Prismatic — a secret, higher-than-Mythic tier: 3 genuinely historical
+// flags (not generic prism/rainbow imagery) that CAN spawn naturally
+// (unlike the Mythic catalog above), just at an astronomically low rate
+// (see PRISMATIC_SPAWN_CHANCE in pickRandomCountry). Real, freely-licensed
+// Wikimedia Commons files, distinct from the HISTORICAL_FLAGS catalog above.
 const PRISMATIC_FLAGS = [
-  { name: 'Prismatic Flag', file: 'Dispersive Prism Illustration by Spigget.jpg' },
-  { name: 'Rainbow Flag', file: 'Double Rainbow near Verona Italy.jpg' },
-  { name: 'Prismatic Rainbow', file: 'Linear visible spectrum.svg' },
+  { name: 'Kingdom of Hawaii', file: 'Flag of Hawaii.svg' },
+  { name: 'Byzantine Empire', file: 'Palaiologos dynasty flag.svg' },
+  { name: 'Kingdom of Bohemia', file: 'Flag of Bohemia.svg' },
 ].map((h) => ({ name: h.name, code: `prism:${h.name}`, file: h.file, prismatic: true }));
 
 function flagImageUrl(code) {
@@ -617,7 +620,7 @@ const HISTORICAL_TIER = { name: 'Mythic', emoji: '🏺', minWeight: 0, maxWeight
 // PRISMATIC_SPAWN_CHANCE in pickRandomCountry below), just unbelievably
 // rarely, so finding one in the wild is a genuine, bragworthy event.
 const PRISMATIC_TIER = { name: 'Prismatic', emoji: '🌈', minWeight: -1, maxWeight: -1, value: 4500, hp: [4000, 6000], atk: [6000, 9000] };
-const PRISMATIC_SPAWN_CHANCE = 0.000001; // 0.0001% per natural spawn roll
+const PRISMATIC_SPAWN_CHANCE = 0.0001; // 0.01% per natural spawn roll
 
 // Out of the box (before any admin touches `/flagsadmin rarity`), weight
 // isn't flat — it's a deterministic pyramid distribution driven by each
@@ -984,6 +987,14 @@ function findAnyFlagByName(name) {
     || Object.values(data.flagCustom).find((c) => c.name === name)
     || null;
 }
+// Reverse of findAnyFlagByName — the display name for any flag code, used
+// by the rarity ranking list below.
+function nameForCode(code) {
+  if (typeof code === 'string' && code.startsWith('prism:')) return PRISMATIC_FLAGS.find((c) => c.code === code)?.name || code;
+  if (typeof code === 'string' && code.startsWith('hist:')) return HISTORICAL_FLAGS.find((c) => c.code === code)?.name || code;
+  if (typeof code === 'string' && code.startsWith('custom:')) return data.flagCustom[code]?.name || code;
+  return COUNTRIES.find((c) => c.code === code)?.name || code;
+}
 function tradeEmbed(session) {
   const sideText = (items) => (items.length ? items.map((i) => `${i.special ? '✨ ' : ''}${i.name}`).join('\n') : '_nothing yet_');
   return new EmbedBuilder().setTitle('🔄 Flag Trade').setColor(0xe67e22).addFields(
@@ -1094,11 +1105,12 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
       const focused = interaction.options.getFocused(true);
       if (focused.name === 'country' && ['flags', 'trade', 'flagsadmin'].includes(interaction.commandName)) {
         const q = focused.value.toLowerCase();
-        // /flagsadmin can also force-spawn/give the historical catalog and any custom flags — everyone else only ever deals in real countries.
+        // /flagsadmin can also force-spawn/give the historical catalog, the
+        // Prismatic catalog, and any custom flags — everyone else only ever deals in real countries.
         const pool = interaction.commandName === 'flagsadmin'
-          ? [...COUNTRIES, ...HISTORICAL_FLAGS.map((h) => ({ name: `🏺 ${h.name}` })), ...Object.values(data.flagCustom).map((c) => ({ name: `🎨 ${c.name}` }))]
+          ? [...COUNTRIES, ...HISTORICAL_FLAGS.map((h) => ({ name: `🏺 ${h.name}` })), ...PRISMATIC_FLAGS.map((h) => ({ name: `🌈 ${h.name}` })), ...Object.values(data.flagCustom).map((c) => ({ name: `🎨 ${c.name}` }))]
           : COUNTRIES;
-        await interaction.respond(pool.filter((c) => c.name.toLowerCase().includes(q)).slice(0, 25).map((c) => ({ name: c.name, value: c.name.replace('🏺 ', '').replace('🎨 ', '') })));
+        await interaction.respond(pool.filter((c) => c.name.toLowerCase().includes(q)).slice(0, 25).map((c) => ({ name: c.name, value: c.name.replace('🏺 ', '').replace('🌈 ', '').replace('🎨 ', '') })));
         return;
       }
       if (focused.name === 'flag' && ['flags', 'trade', 'flagsadmin'].includes(interaction.commandName)) {
@@ -1204,9 +1216,9 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
           '/flagsadmin custom create/list/delete (make your own flag with\n' +
           '            a name and image, local to this server — behaves\n' +
           '            like a historical flag: admin spawn/give only)\n' +
-          '/flagsdex about/achievements/rarities (how it works,\n' +
-          '            unlockables, and rarity tiers from rarest to most\n' +
-          '            common — rarer & shiny & event flags are worth more)\n' +
+          '/flagsdex about/achievements/rarities/ranking (how it\n' +
+          '            works, unlockables, rarity tiers, and the full\n' +
+          '            flag-by-flag ranking from rarest to most common)\n' +
           '🌈 Prismatic flags (3 of them) can spawn naturally at an\n' +
           '            astronomically low rate, and 🥚 Easter egg flags\n' +
           '            show up on their own every couple of hours — both\n' +
@@ -1864,7 +1876,7 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
           if (!forced) { await interaction.reply({ content: `Couldn't find a country or historical flag named "${countryName}".`, ephemeral: true }); return; }
         }
         if (forced && forcedEventTag) forced = { ...forced, fromEvent: forcedEventTag };
-        const label = forced ? `**${forced.name}**${forced.historical ? ' 🏺 (historical)' : ''}${forcedEventTag ? ` 📅 (${forcedEventTag})` : ''}` : 'a random flag';
+        const label = forced ? `**${forced.name}**${forced.historical ? ' 🏺 (historical)' : ''}${forced.prismatic ? ' 🌈 (prismatic)' : ''}${forcedEventTag ? ` 📅 (${forcedEventTag})` : ''}` : 'a random flag';
         await interaction.reply({ content: `🌍 Force-spawning ${amount > 1 ? `**${amount}x** ` : ''}${label}${amount > 1 ? ' in a row' : ''}...`, ephemeral: true });
         for (let i = 0; i < amount; i += 1) {
           await spawnFlag(guild, data.flagConfig.channelId, forced, specialOpt === null ? undefined : specialOpt);
@@ -1884,7 +1896,7 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
         (data.flagCollections[target.id] ??= []).push(instance);
         const newlyUnlocked = checkAchievements(target.id);
         saveData(data);
-        await interaction.reply({ content: `✅ Gave **${target.username}** ${special ? '✨ ' : ''}**${country.name}**${country.historical ? ' 🏺' : ''}.`, allowedMentions: { parse: [] } });
+        await interaction.reply({ content: `✅ Gave **${target.username}** ${special ? '✨ ' : ''}**${country.name}**${country.historical ? ' 🏺' : ''}${country.prismatic ? ' 🌈' : ''}.`, allowedMentions: { parse: [] } });
         if (newlyUnlocked.length) await interaction.followUp({ content: `<@${target.id}>`, embeds: [achievementUnlockEmbed(target, newlyUnlocked)], allowedMentions: { users: [target.id] } }).catch(() => {});
         return;
       }
@@ -2016,7 +2028,7 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
             '**Player commands:** `/flags`, `/trade`, `/collector`, `/flagsdex achievements`\n' +
             '**Admin commands:** `/flagsconfig`, `/flagsadmin` (incl. `/flagsadmin event` for reusable, rare bonus-flag events)\n\n' +
             `There are **${COUNTRIES.length}** catchable countries, plus rare 🏺 historical flags admins can force-spawn or give, and a small chance any catch comes out ✨ shiny.\n` +
-            `🌈 **Prismatic** flags (${PRISMATIC_FLAGS.length} of them) can spawn naturally too — but the odds are astronomically low (about **${(PRISMATIC_SPAWN_CHANCE * 100).toFixed(6)}%** per spawn).\n` +
+            `🌈 **Prismatic** flags (${PRISMATIC_FLAGS.length} of them) can spawn naturally too — but the odds are astronomically low (about **${(PRISMATIC_SPAWN_CHANCE * 100).toFixed(2)}%** per spawn).\n` +
             `🥚 Keep an eye out for **Easter egg** flags — they show up on their own every couple of hours and are worth double.\n` +
             "Every flag has its own flavor **special ability** — check `/flags info` on one to see it, shown publicly so everyone in the channel can admire your pull.\n" +
             `**${ACHIEVEMENTS.length}** achievements to unlock — check \`/flagsdex achievements\`.`
@@ -2041,7 +2053,7 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
           if (g) g.names.push(c.name);
         }
         const lines = [
-          `🌈 **${PRISMATIC_TIER.name}** — worth **${PRISMATIC_TIER.value}**. ${PRISMATIC_FLAGS.length} flags: ${PRISMATIC_FLAGS.map((f) => f.name).join(', ')}. Can spawn naturally, but the odds are about **${(PRISMATIC_SPAWN_CHANCE * 100).toFixed(6)}%** per spawn — by far the rarest thing in the game.`,
+          `🌈 **${PRISMATIC_TIER.name}** — worth **${PRISMATIC_TIER.value}**. ${PRISMATIC_FLAGS.length} flags: ${PRISMATIC_FLAGS.map((f) => f.name).join(', ')}. Can spawn naturally, but the odds are about **${(PRISMATIC_SPAWN_CHANCE * 100).toFixed(2)}%** per spawn — by far the rarest thing in the game.`,
           `🏺 **Mythic (Historical)** — worth **${HISTORICAL_TIER.value}**. ${HISTORICAL_FLAGS.length} flags, admin-only (never spawn naturally — see \`/flagsadmin spawn\`/\`give\`).`,
         ];
         for (const g of groups) {
@@ -2051,7 +2063,29 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
         }
         const rankTotal = PRISMATIC_FLAGS.length + HISTORICAL_FLAGS.length + COUNTRIES.length;
         const embed = new EmbedBuilder().setTitle('🌍 FlagsDex rarity tiers — rarest to most common').setColor(0x9b59b6)
-          .setDescription(`${lines.join('\n\n')}\n\nEvery flag also has its own numbered rank, **T1** (the single rarest) through **T${rankTotal}** (the single most common) — check \`/flags info\` on any of yours to see its exact rank.\n✨ Shiny triples a flag's worth, catching one during an event doubles it again, and 🥚 Easter eggs (which fire on their own every couple of hours) also double it.\n🔁 Got duplicates? \`/flags redeem\` trades some in for a rarer one.`);
+          .setDescription(`${lines.join('\n\n')}\n\nEvery flag also has its own numbered rank, **T1** (the single rarest) through **T${rankTotal}** (the single most common) — check \`/flags info\` on any of yours to see its exact rank, or \`/flagsdex ranking\` for the full ordered list.\n✨ Shiny triples a flag's worth, catching one during an event doubles it again, and 🥚 Easter eggs (which fire on their own every couple of hours) also double it.\n🔁 Got duplicates? \`/flags redeem\` trades some in for a rarer one.`);
+        await interaction.reply({ embeds: [embed] });
+        return;
+      }
+      if (sub === 'ranking') {
+        // Every flag in the dex, in order from the single rarest (T1) to the
+        // single most common (T<total>) — Prismatic first, then Mythic
+        // (historical), then every real country by its spawn weight.
+        const ranking = computeTierRanking();
+        const perPage = 25;
+        const totalPages = Math.ceil(ranking.length / perPage);
+        const page = Math.min(Math.max(interaction.options.getInteger('page') || 1, 1), totalPages);
+        const slice = ranking.slice((page - 1) * perPage, page * perPage);
+        const lines = slice.map((code, i) => {
+          const rank = (page - 1) * perPage + i + 1;
+          const tier = rarityTierFor(code);
+          const nm = nameForCode(code);
+          const tag = code.startsWith('prism:') ? ' 🌈' : code.startsWith('hist:') ? ' 🏺' : '';
+          return `**T${rank}.** ${tier.emoji} ${nm}${tag} — worth ${tier.value}`;
+        });
+        const embed = new EmbedBuilder().setTitle(`🌍 FlagsDex ranking — rarest to most common (page ${page}/${totalPages})`).setColor(0x9b59b6)
+          .setDescription(lines.join('\n'))
+          .setFooter({ text: `${ranking.length} flags total — use the page option to see more, e.g. /flagsdex ranking page:${Math.min(page + 1, totalPages)}` });
         await interaction.reply({ embeds: [embed] });
         return;
       }
