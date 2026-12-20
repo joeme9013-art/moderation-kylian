@@ -12,7 +12,89 @@ const fs = require('fs');
 // real Ballsdex. MessageContent is a privileged intent — turn it on in
 // the Discord Developer Portal under your bot's Bot tab ("Message
 // Content Intent"), or catching will silently never trigger.
-const client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent] });
+// GuildVoiceStates is needed for /vc join/say/leave (joining a voice
+// channel and reading who's in it).
+const client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent, GatewayIntentBits.GuildVoiceStates] });
+
+// --- Voice (/vc) support ------------------------------------------------
+// Lazy/optional, same pattern as the canvas flag-pixelation feature below:
+// if the extra npm packages aren't installed, /vc just replies that voice
+// isn't set up instead of crashing the whole bot on startup. To enable it,
+// add these to package.json and redeploy:
+//   npm install @discordjs/voice libsodium-wrappers opusscript ffmpeg-static
+// (libsodium-wrappers + opusscript are pure-JS, so no native build step is
+// needed on Render's free tier; ffmpeg-static ships its own ffmpeg binary
+// for transcoding the TTS mp3 into Discord-playable Opus audio.)
+let voiceLib = null;
+try {
+  voiceLib = require('@discordjs/voice');
+  require('libsodium-wrappers'); // encryption — @discordjs/voice finds this on its own at runtime
+  require('opusscript'); // pure-JS Opus encoder — @discordjs/voice finds this on its own at runtime
+  process.env.FFMPEG_PATH = require('ffmpeg-static');
+} catch {
+  voiceLib = null;
+}
+// guildId -> { connection, player, textQueue: [], processing: bool }
+const voiceConnections = new Map();
+async function joinVc(channel) {
+  const { joinVoiceChannel, createAudioPlayer, NoSubscriberBehavior, entersState, VoiceConnectionStatus } = voiceLib;
+  const existing = voiceConnections.get(channel.guild.id);
+  if (existing && existing.connection.joinConfig.channelId === channel.id) return existing;
+  if (existing) { existing.connection.destroy(); voiceConnections.delete(channel.guild.id); }
+  const connection = joinVoiceChannel({ channelId: channel.id, guildId: channel.guild.id, adapterCreator: channel.guild.voiceAdapterCreator, selfDeaf: true });
+  await entersState(connection, VoiceConnectionStatus.Ready, 15000);
+  const player = createAudioPlayer({ behaviors: { noSubscriber: NoSubscriberBehavior.Play } });
+  connection.subscribe(player);
+  const entry = { connection, player, textQueue: [], processing: false };
+  voiceConnections.set(channel.guild.id, entry);
+  return entry;
+}
+// Google Translate's unofficial TTS endpoint — free, no API key, but caps
+// out around 200 characters per request, hence chunkSpeechText below.
+function fetchTtsStream(text, lang) {
+  return new Promise((resolve, reject) => {
+    const url = `https://translate.google.com/translate_tts?ie=UTF-8&q=${encodeURIComponent(text)}&tl=${lang}&client=tw-ob&ttsspeed=1`;
+    require('https').get(url, { headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' } }, (res) => {
+      if (res.statusCode !== 200) { reject(new Error(`TTS request failed (${res.statusCode})`)); return; }
+      resolve(res);
+    }).on('error', reject);
+  });
+}
+function chunkSpeechText(text, max = 200) {
+  const words = text.trim().split(/\s+/);
+  const chunks = [];
+  let cur = '';
+  for (const w of words) {
+    const next = cur ? `${cur} ${w}` : w;
+    if (next.length > max) { if (cur) chunks.push(cur); cur = w; } else cur = next;
+  }
+  if (cur) chunks.push(cur);
+  return chunks.length ? chunks : [text.slice(0, max)];
+}
+// Queues `text` to be spoken in whichever voice channel the bot is already
+// connected to in this guild, one chunk at a time so overlapping /vc say
+// calls don't talk over each other.
+async function enqueueSpeech(guild, text) {
+  const entry = voiceConnections.get(guild.id);
+  if (!entry) throw new Error('not-connected');
+  const { createAudioResource, StreamType, AudioPlayerStatus, entersState } = voiceLib;
+  entry.textQueue.push(...chunkSpeechText(text));
+  if (entry.processing) return;
+  entry.processing = true;
+  while (entry.textQueue.length) {
+    const chunk = entry.textQueue.shift();
+    try {
+      const stream = await fetchTtsStream(chunk, 'en');
+      const resource = createAudioResource(stream, { inputType: StreamType.Arbitrary });
+      entry.player.play(resource);
+      await entersState(entry.player, AudioPlayerStatus.Playing, 15000).catch(() => {});
+      await new Promise((resolve) => { entry.player.once(AudioPlayerStatus.Idle, resolve); });
+    } catch (err) {
+      console.error('TTS playback error:', err);
+    }
+  }
+  entry.processing = false;
+}
 
 // Without these, one unexpected error anywhere outside a try/catch (a bad
 // network blip, a Discord API hiccup) can silently kill the whole Node
@@ -57,7 +139,7 @@ const { AsyncLocalStorage } = require('async_hooks');
 const guildContext = new AsyncLocalStorage();
 const GUILD_KEYS = [
   'flagConfig', 'flagCollections', 'flagBlacklist', 'flagFriends', 'flagBlocked', 'flagTradeHistory', 'flagRarity', 'flagPrivate', 'flagAchievements', 'flagGivenCount',
-  'flagEvents', 'flagActiveEvent', 'flagEventHistory', 'flagLuck', 'flagCustom',
+  'flagEvents', 'flagActiveEvent', 'flagEventHistory', 'flagLuck', 'flagCustom', 'flagBotAdmins',
 ];
 function newGuildStore() {
   return {
@@ -77,9 +159,18 @@ function newGuildStore() {
     flagEventHistory: [], // [{ name, startedAt, endedAt }] — past runs of an event, most recent first (capped), so a finished event is easy to find and start again
     flagLuck: null, // { multiplier: 2|4|8, until, startedAt } or null — `until: null` means indefinite, same convention as flagActiveEvent
     flagCustom: {}, // code ('custom:<name>') -> { name, code, imageUrl, addedBy, at } — admin-made flags local to this server, behave like historical ones (admin spawn/give only)
+    flagBotAdmins: [], // [userId,...] — users granted bot-admin access via /flagsadmin admins add, on top of anyone with real Discord Administrator permission
   };
 }
 function currentGuildId() { return guildContext.getStore()?.guildId || '__global__'; }
+// True for a real Discord server Administrator OR anyone granted bot-admin
+// access via /flagsadmin admins add — used for every /flagsconfig and
+// /flagsadmin gate, and to decide who's allowed to claim the Admin Ball.
+function hasFlagAdmin(member) {
+  if (!member) return false;
+  if (member.permissions?.has?.(PermissionsBitField.Flags.Administrator)) return true;
+  return (data.flagBotAdmins || []).includes(member.id);
+}
 function installGuildAccessors(obj) {
   obj.guilds ??= {};
   const store = () => (obj.guilds[currentGuildId()] ??= newGuildStore());
@@ -312,6 +403,26 @@ const slashCommands = [
     .addSubcommand((s) => s.setName('history').setDescription('Show your past completed trades.')
       .addUserOption((o) => o.setName('user').setDescription('Only trades with this person').setRequired(false))),
 
+  new SlashCommandBuilder().setName('battle').setDescription('Battle another player with your caught flags — up to 7 each.')
+    .addSubcommand((s) => s.setName('challenge').setDescription('Challenge someone to a flag battle.')
+      .addUserOption((o) => o.setName('opponent').setDescription('Who to challenge').setRequired(true)))
+    .addSubcommand((s) => s.setName('team').setDescription('Pick your lineup (1-7 flags, in fighting order) for your accepted battle.')
+      .addStringOption((o) => o.setName('flag1').setDescription('Flag 1 (sent out first)').setRequired(true).setAutocomplete(true))
+      .addStringOption((o) => o.setName('flag2').setDescription('Flag 2').setRequired(false).setAutocomplete(true))
+      .addStringOption((o) => o.setName('flag3').setDescription('Flag 3').setRequired(false).setAutocomplete(true))
+      .addStringOption((o) => o.setName('flag4').setDescription('Flag 4').setRequired(false).setAutocomplete(true))
+      .addStringOption((o) => o.setName('flag5').setDescription('Flag 5').setRequired(false).setAutocomplete(true))
+      .addStringOption((o) => o.setName('flag6').setDescription('Flag 6').setRequired(false).setAutocomplete(true))
+      .addStringOption((o) => o.setName('flag7').setDescription('Flag 7').setRequired(false).setAutocomplete(true)))
+    .addSubcommand((s) => s.setName('cancel').setDescription('Cancel your pending or in-progress battle.')),
+
+  new SlashCommandBuilder().setName('vc').setDescription('Have the bot join a voice channel and speak using text-to-speech.')
+    .addSubcommand((s) => s.setName('join').setDescription('Join a voice channel (defaults to the one you\'re in).')
+      .addChannelOption((o) => o.setName('channel').setDescription('Voice channel to join').setRequired(false).addChannelTypes(ChannelType.GuildVoice)))
+    .addSubcommand((s) => s.setName('say').setDescription('Speak some text out loud in voice chat.')
+      .addStringOption((o) => o.setName('text').setDescription('What to say').setRequired(true).setMaxLength(500)))
+    .addSubcommand((s) => s.setName('leave').setDescription('Leave the voice channel.')),
+
   new SlashCommandBuilder().setName('collector').setDescription('Your FlagsDex profile: settings, friends and blocks.')
     .addSubcommand((s) => s.setName('settings').setDescription('Change whether others can view your collection.')
       .addBooleanOption((o) => o.setName('public').setDescription('Can anyone view your collection?').setRequired(true)))
@@ -403,7 +514,13 @@ const slashCommands = [
         .addStringOption((o) => o.setName('image_url').setDescription('...or paste a direct image URL instead').setRequired(false).setMaxLength(500)))
       .addSubcommand((s) => s.setName('list').setDescription('List this server\'s custom flags.'))
       .addSubcommand((s) => s.setName('delete').setDescription('Delete a custom flag.')
-        .addStringOption((o) => o.setName('name').setDescription('Custom flag to delete').setRequired(true).setAutocomplete(true)))),
+        .addStringOption((o) => o.setName('name').setDescription('Custom flag to delete').setRequired(true).setAutocomplete(true))))
+    .addSubcommandGroup((g) => g.setName('admins').setDescription('Grant/revoke bot-admin access to /flagsadmin, without real Discord Administrator permission.')
+      .addSubcommand((s) => s.setName('add').setDescription('Make someone a bot admin here.')
+        .addUserOption((o) => o.setName('user').setDescription('Who to make a bot admin').setRequired(true)))
+      .addSubcommand((s) => s.setName('remove').setDescription('Revoke someone\'s bot-admin access.')
+        .addUserOption((o) => o.setName('user').setDescription('Who to remove').setRequired(true)))
+      .addSubcommand((s) => s.setName('list').setDescription('List current bot admins.'))),
 
   new SlashCommandBuilder().setName('flagsdex').setDescription('About FlagsDex, and achievements you can unlock.')
     .addSubcommand((s) => s.setName('about').setDescription('How FlagsDex works and what you can do.'))
@@ -522,9 +639,20 @@ const PRISMATIC_FLAGS = [
   { name: 'Kingdom of Bohemia', file: 'Flag of Bohemia.svg' },
 ].map((h) => ({ name: h.name, code: `prism:${h.name}`, file: h.file, prismatic: true }));
 
+// The Admin Ball — a single, ultra-powerful one-off flag that only exists
+// via /flagsadmin spawn/give, and that only an admin (real Discord
+// Administrator, or someone granted bot-admin access via /flagsadmin admins
+// add) is allowed to actually claim — see the admin-only guard in
+// finalizeCatch. A neutral, apolitical heraldic crown icon from Wikimedia
+// Commons, fitting the "Admin" theme without being any real nation's flag.
+const ADMIN_FLAGS = [
+  { name: 'Admin Ball', file: 'Heraldic Imperial Crown (Common).svg' },
+].map((h) => ({ name: h.name, code: `admin:${h.name}`, file: h.file, adminOnly: true }));
+
 function flagImageUrl(code) {
-  if (typeof code === 'string' && (code.startsWith('hist:') || code.startsWith('prism:'))) {
-    const h = (code.startsWith('hist:') ? HISTORICAL_FLAGS : PRISMATIC_FLAGS).find((x) => x.code === code);
+  if (typeof code === 'string' && (code.startsWith('hist:') || code.startsWith('prism:') || code.startsWith('admin:'))) {
+    const pool = code.startsWith('hist:') ? HISTORICAL_FLAGS : code.startsWith('prism:') ? PRISMATIC_FLAGS : ADMIN_FLAGS;
+    const h = pool.find((x) => x.code === code);
     // ?width=320 asks MediaWiki's FilePath redirect for a rendered PNG at
     // that size (some of these source files are .svg, which neither
     // Discord's embed preview nor @napi-rs/canvas's loadImage can decode
@@ -543,7 +671,7 @@ function resolveCountryGuess(raw) {
   if (!norm) return null;
   const aliasTarget = FLAG_NAME_ALIASES[norm];
   const targetNorm = aliasTarget ? normalizeGuess(aliasTarget) : norm;
-  return [...COUNTRIES, ...HISTORICAL_FLAGS, ...PRISMATIC_FLAGS, ...Object.values(data.flagCustom)].find((c) => normalizeGuess(c.name) === targetNorm) || null;
+  return [...COUNTRIES, ...HISTORICAL_FLAGS, ...PRISMATIC_FLAGS, ...ADMIN_FLAGS, ...Object.values(data.flagCustom)].find((c) => normalizeGuess(c.name) === targetNorm) || null;
 }
 
 // Runtime-only spawn state (per guild) — deliberately NOT persisted. This
@@ -580,6 +708,13 @@ function nextSpawnDelayMs(cfg) {
 // Keyed by a stable pair key so either participant's commands find it.
 const activeTrades = new Map();
 function tradeKey(guildId, idA, idB) { return [guildId, ...[idA, idB].sort()].join(':'); }
+
+// Active battle sessions (/battle) — runtime-only, never persisted, same
+// pair-key convention as trades. `status`: 'pending' (challenge sent, not
+// yet accepted) -> 'accepted' (both picking teams via /battle team) ->
+// 'done' (resolved, entry removed).
+const activeBattles = new Map();
+function battleKey(guildId, idA, idB) { return [guildId, ...[idA, idB].sort()].join(':'); }
 
 // `until: null` means the event was started with no time limit and runs
 // until an admin stops it by hand — as long as the admin wants.
@@ -621,6 +756,10 @@ const HISTORICAL_TIER = { name: 'Mythic', emoji: '🏺', minWeight: 0, maxWeight
 // rarely, so finding one in the wild is a genuine, bragworthy event.
 const PRISMATIC_TIER = { name: 'Prismatic', emoji: '🌈', minWeight: -1, maxWeight: -1, value: 4500, hp: [4000, 6000], atk: [6000, 9000] };
 const PRISMATIC_SPAWN_CHANCE = 0.0001; // 0.01% per natural spawn roll
+// Admin tier — sits above even Prismatic. Never spawns naturally (admin-only
+// force-spawn/give, like Mythic), and only an admin is allowed to catch it —
+// enforced in finalizeCatch, not just a display tier.
+const ADMIN_TIER = { name: 'Admin', emoji: '🛡️', minWeight: -2, maxWeight: -2, value: 99999, hp: [99999, 99999], atk: [99999, 99999] };
 
 // Out of the box (before any admin touches `/flagsadmin rarity`), weight
 // isn't flat — it's a deterministic pyramid distribution driven by each
@@ -644,6 +783,7 @@ function defaultWeightFor(code) {
 }
 function countryWeight(code) { return Math.max(1, data.flagRarity[code] ?? defaultWeightFor(code)); }
 function rarityTierFor(code) {
+  if (typeof code === 'string' && code.startsWith('admin:')) return ADMIN_TIER;
   if (typeof code === 'string' && code.startsWith('prism:')) return PRISMATIC_TIER;
   if (typeof code === 'string' && code.startsWith('hist:')) return HISTORICAL_TIER;
   const w = countryWeight(code);
@@ -712,6 +852,132 @@ function abilityForCode(code) {
   return SPECIAL_ABILITIES[h % SPECIAL_ABILITIES.length];
 }
 
+// ------------------------------------------------------------
+// Battle engine (/battle) — a simple, Pokémon-style 1v1-at-a-time team
+// fight, up to 7 flags per side. Each flag's HP/Attack come straight from
+// statsForInstance (the same card stats shown in /flags info), and its
+// flavor SPECIAL_ABILITIES entry gets a real, numeric effect here instead
+// of being pure flavor text.
+// ------------------------------------------------------------
+function fighterFromInstance(inst) {
+  const stats = statsForInstance(inst);
+  const ability = abilityForCode(inst.code);
+  return {
+    name: inst.name, code: inst.code, maxHp: stats.hp, hp: stats.hp, atk: stats.atk, ability,
+    firstHitDealt: false, firstHitReceived: false, secondWindUsed: false, atkDebuff: 0, chained: false, hitsDealt: 0, frozenSkips: 0,
+  };
+}
+// One attack from `attacker` onto `defender` — resolves miss/dodge/ability
+// modifiers and returns { dmg, note }. Never returns a negative or
+// non-integer amount, and a connecting hit always deals at least 1, so a
+// duel can never stall out forever even with heavy damage reduction.
+function resolveAttack(attacker, defender, turn) {
+  if (attacker.ability.name !== 'Dead Aim' && Math.random() < 0.05) return { dmg: 0, note: `${attacker.name}'s attack missed!` };
+  if (defender.ability.name === 'Shadow Step' && Math.random() < 0.15) return { dmg: 0, note: `${defender.name} dodged with Shadow Step!` };
+  let dmg = attacker.atk * (0.85 + Math.random() * 0.3);
+  let note = null;
+  if ((attacker.ability.name === 'Surge Strike' || attacker.ability.name === 'Prism Burst') && !attacker.firstHitDealt) {
+    dmg *= attacker.ability.name === 'Surge Strike' ? 1.5 : 1.4;
+    note = `${attacker.name} unleashed ${attacker.ability.name}!`;
+  }
+  if (attacker.ability.name === 'Overclock') {
+    attacker.hitsDealt += 1;
+    if (attacker.hitsDealt % 3 === 0) { dmg *= 1.5; note = `${attacker.name} landed a critical hit (Overclock)!`; }
+  }
+  if (attacker.ability.name === 'Last Stand') dmg *= 1 + (1 - attacker.hp / attacker.maxHp);
+  if (attacker.atkDebuff) dmg *= (1 - attacker.atkDebuff);
+  if (defender.ability.name === 'Iron Guard' && !defender.firstHitReceived) {
+    dmg *= 0.25;
+    note = `${defender.name}'s Iron Guard absorbed most of the hit!`;
+  }
+  if (defender.ability.name === 'Adaptive Plating') dmg *= Math.max(0.7, 1 - Math.min(0.3, turn * 0.02));
+  dmg = Math.max(1, Math.round(dmg));
+  attacker.firstHitDealt = true;
+  defender.firstHitReceived = true;
+  if (attacker.ability.name === 'Binding Chains' && !defender.chained) {
+    defender.atkDebuff += 0.1;
+    defender.chained = true;
+    note = `${attacker.name}'s Binding Chains weakened ${defender.name}!`;
+  }
+  return { dmg, note };
+}
+// Simulates one flag against another until one hits 0 HP (or a 60-turn
+// safety cap is hit, in which case whoever has more HP% left wins the tie).
+// `a` and `b` are mutated in place (fighterFromInstance objects).
+function simulateDuel(a, b) {
+  const first = (a.ability.name === 'Gale Force') !== (b.ability.name === 'Gale Force')
+    ? (a.ability.name === 'Gale Force' ? 'a' : 'b')
+    : (a.atk >= b.atk ? 'a' : 'b');
+  const order = first === 'a' ? ['a', 'b'] : ['b', 'a'];
+  const combatants = { a, b };
+  const notes = [];
+  let turn = 0;
+  while (a.hp > 0 && b.hp > 0 && turn < 60) {
+    turn += 1;
+    for (const key of order) {
+      const attacker = combatants[key];
+      const defender = combatants[key === 'a' ? 'b' : 'a'];
+      if (attacker.hp <= 0 || defender.hp <= 0) continue;
+      if (attacker.frozenSkips > 0) { attacker.frozenSkips -= 1; continue; }
+      const hits = attacker.ability.name === 'Riptide' ? 2 : 1;
+      for (let h = 0; h < hits; h += 1) {
+        if (attacker.hp <= 0 || defender.hp <= 0) break;
+        const res = resolveAttack(attacker, defender, turn);
+        defender.hp = Math.max(0, defender.hp - res.dmg);
+        if (res.note && notes.length < 4) notes.push(res.note);
+        if (attacker.ability.name === 'Drain Touch' && res.dmg > 0) {
+          attacker.hp = Math.min(attacker.maxHp, attacker.hp + Math.round(res.dmg * 0.3));
+        }
+        if (attacker.ability.name === 'Scorch' && res.dmg > 0) {
+          defender.hp = Math.max(0, defender.hp - Math.max(1, Math.round(defender.maxHp * 0.03)));
+        }
+        if (attacker.ability.name === 'Deep Freeze' && res.dmg > 0 && Math.random() < 0.2) {
+          defender.frozenSkips += 1;
+          if (notes.length < 4) notes.push(`${defender.name} was frozen solid!`);
+        }
+        if (defender.ability.name === 'Second Wind' && !defender.secondWindUsed && defender.hp > 0 && defender.hp <= defender.maxHp * 0.5) {
+          defender.secondWindUsed = true;
+          defender.hp = Math.min(defender.maxHp, defender.hp + Math.round(defender.maxHp * 0.25));
+          if (notes.length < 4) notes.push(`${defender.name} used Second Wind to heal up!`);
+        }
+      }
+    }
+  }
+  let winner;
+  if (a.hp <= 0 && b.hp <= 0) winner = a.hp === b.hp ? 'draw' : (a.hp > b.hp ? 'a' : 'b');
+  else if (a.hp <= 0) winner = 'b';
+  else if (b.hp <= 0) winner = 'a';
+  else winner = (a.hp / a.maxHp >= b.hp / b.maxHp) ? 'a' : 'b'; // 60-turn timeout — higher remaining HP% wins
+  return { winner, turns: turn, notes };
+}
+// Simulates a whole team battle — each side sends its flags in one at a
+// time, in the order the team was submitted, loser's flag is knocked out
+// and the next one steps up, same as a classic creature-collector battle.
+// Returns a condensed, duel-by-duel log plus the overall winning side.
+function simulateBattle(instancesA, instancesB) {
+  const teamA = instancesA.map(fighterFromInstance);
+  const teamB = instancesB.map(fighterFromInstance);
+  let ia = 0, ib = 0;
+  const log = [];
+  while (ia < teamA.length && ib < teamB.length) {
+    const a = teamA[ia], b = teamB[ib];
+    const result = simulateDuel(a, b);
+    const noteText = result.notes.length ? ` _(${result.notes.join('; ')})_` : '';
+    if (result.winner === 'draw') {
+      log.push(`🤝 **${a.name}** and **${b.name}** knocked each other out after ${result.turns} turns.${noteText}`);
+      ia += 1; ib += 1;
+    } else if (result.winner === 'a') {
+      log.push(`⚔️ **${a.name}** defeated **${b.name}** after ${result.turns} turns!${noteText}`);
+      ib += 1;
+    } else {
+      log.push(`⚔️ **${b.name}** defeated **${a.name}** after ${result.turns} turns!${noteText}`);
+      ia += 1;
+    }
+  }
+  const winnerSide = ia >= teamA.length && ib >= teamB.length ? 'draw' : (ia >= teamA.length ? 'B' : 'A');
+  return { log, winnerSide, remainingA: teamA.length - ia, remainingB: teamB.length - ib };
+}
+
 // Every single catchable flag also gets its own numbered rank — T1 is the
 // single rarest flag in the whole dex, T<total> the single most common —
 // on top of (not instead of) the named tiers above. The 3 Prismatic flags
@@ -721,6 +987,7 @@ function abilityForCode(code) {
 // demand — cheap enough (a few hundred entries) that there's no need to
 // cache it.
 function computeTierRanking() {
+  const adminCodes = ADMIN_FLAGS.map((h) => h.code);
   const prismaticCodes = PRISMATIC_FLAGS.map((h) => h.code);
   const historicalCodes = HISTORICAL_FLAGS.map((h) => h.code);
   // Custom flags (`/flagsadmin custom create`) sit in the normal weighted
@@ -729,7 +996,7 @@ function computeTierRanking() {
   const countryCodes = [...COUNTRIES, ...Object.values(data.flagCustom)]
     .sort((a, b) => countryWeight(a.code) - countryWeight(b.code) || a.name.localeCompare(b.name))
     .map((c) => c.code);
-  return [...prismaticCodes, ...historicalCodes, ...countryCodes];
+  return [...adminCodes, ...prismaticCodes, ...historicalCodes, ...countryCodes];
 }
 function tierRankFor(code) {
   const ranking = computeTierRanking();
@@ -853,9 +1120,13 @@ async function spawnFlag(guild, channelId, forcedCountry, forcedSpecial, isEaste
 // the Catch button's modal). Returns null if the flag was already caught
 // (e.g. someone else beat them to it between opening the modal and
 // submitting it) so each caller can report that instead of double-awarding.
-async function finalizeCatch(guildId, user, pending) {
+// `member` is the catcher's GuildMember — needed to enforce the Admin Ball's
+// admin-only claim restriction; a non-admin's attempt is rejected WITHOUT
+// consuming the pending flag, so an admin can still come along and claim it.
+async function finalizeCatch(guildId, user, pending, member) {
   const runtime = getFlagRuntime(guildId);
   if (runtime.pendingByMessage.get(pending.messageId) !== pending) return null; // already caught — avoid a double-catch race
+  if (pending.code.startsWith('admin:') && !hasFlagAdmin(member)) return { denied: true };
   runtime.pendingByMessage.delete(pending.messageId);
   const uid = user.id;
   const list = (data.flagCollections[uid] ??= []);
@@ -877,15 +1148,17 @@ async function finalizeCatch(guildId, user, pending) {
 }
 
 async function catchFlag(message, pending) {
-  const result = await finalizeCatch(message.guild.id, message.author, pending);
+  const result = await finalizeCatch(message.guild.id, message.author, pending, message.member);
   if (!result) return;
+  if (result.denied) { await message.reply({ content: '🛡️ Only admins can claim the Admin Ball.', allowedMentions: { repliedUser: false } }).catch(() => {}); return; }
   await message.reply({ embeds: [result.embed], allowedMentions: { repliedUser: false } }).catch(() => message.channel.send({ embeds: [result.embed] }).catch(() => {}));
   if (result.newlyUnlocked.length) await message.channel.send({ embeds: [achievementUnlockEmbed(message.author, result.newlyUnlocked)] }).catch(() => {});
 }
 
 async function catchFlagFromInteraction(submitted, pending) {
-  const result = await finalizeCatch(submitted.guild.id, submitted.user, pending);
+  const result = await finalizeCatch(submitted.guild.id, submitted.user, pending, submitted.member);
   if (!result) { await submitted.reply({ content: 'Too slow — someone already caught that one.', ephemeral: true }).catch(() => {}); return; }
+  if (result.denied) { await submitted.reply({ content: '🛡️ Only admins can claim the Admin Ball.', ephemeral: true }).catch(() => {}); return; }
   await submitted.reply({ embeds: [result.embed] }).catch(() => {});
   if (result.newlyUnlocked.length) await submitted.followUp({ embeds: [achievementUnlockEmbed(submitted.user, result.newlyUnlocked)] }).catch(() => {});
 }
@@ -984,12 +1257,14 @@ function findAnyFlagByName(name) {
   return COUNTRIES.find((c) => c.name === name)
     || HISTORICAL_FLAGS.find((c) => c.name === name)
     || PRISMATIC_FLAGS.find((c) => c.name === name)
+    || ADMIN_FLAGS.find((c) => c.name === name)
     || Object.values(data.flagCustom).find((c) => c.name === name)
     || null;
 }
 // Reverse of findAnyFlagByName — the display name for any flag code, used
 // by the rarity ranking list below.
 function nameForCode(code) {
+  if (typeof code === 'string' && code.startsWith('admin:')) return ADMIN_FLAGS.find((c) => c.code === code)?.name || code;
   if (typeof code === 'string' && code.startsWith('prism:')) return PRISMATIC_FLAGS.find((c) => c.code === code)?.name || code;
   if (typeof code === 'string' && code.startsWith('hist:')) return HISTORICAL_FLAGS.find((c) => c.code === code)?.name || code;
   if (typeof code === 'string' && code.startsWith('custom:')) return data.flagCustom[code]?.name || code;
@@ -1106,11 +1381,12 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
       if (focused.name === 'country' && ['flags', 'trade', 'flagsadmin'].includes(interaction.commandName)) {
         const q = focused.value.toLowerCase();
         // /flagsadmin can also force-spawn/give the historical catalog, the
-        // Prismatic catalog, and any custom flags — everyone else only ever deals in real countries.
+        // Prismatic catalog, the Admin Ball, and any custom flags —
+        // everyone else only ever deals in real countries.
         const pool = interaction.commandName === 'flagsadmin'
-          ? [...COUNTRIES, ...HISTORICAL_FLAGS.map((h) => ({ name: `🏺 ${h.name}` })), ...PRISMATIC_FLAGS.map((h) => ({ name: `🌈 ${h.name}` })), ...Object.values(data.flagCustom).map((c) => ({ name: `🎨 ${c.name}` }))]
+          ? [...COUNTRIES, ...HISTORICAL_FLAGS.map((h) => ({ name: `🏺 ${h.name}` })), ...PRISMATIC_FLAGS.map((h) => ({ name: `🌈 ${h.name}` })), ...ADMIN_FLAGS.map((h) => ({ name: `🛡️ ${h.name}` })), ...Object.values(data.flagCustom).map((c) => ({ name: `🎨 ${c.name}` }))]
           : COUNTRIES;
-        await interaction.respond(pool.filter((c) => c.name.toLowerCase().includes(q)).slice(0, 25).map((c) => ({ name: c.name, value: c.name.replace('🏺 ', '').replace('🌈 ', '').replace('🎨 ', '') })));
+        await interaction.respond(pool.filter((c) => c.name.toLowerCase().includes(q)).slice(0, 25).map((c) => ({ name: c.name, value: c.name.replace('🏺 ', '').replace('🌈 ', '').replace('🛡️ ', '').replace('🎨 ', '') })));
         return;
       }
       if (focused.name === 'flag' && ['flags', 'trade', 'flagsadmin'].includes(interaction.commandName)) {
@@ -1118,6 +1394,13 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
         // /flagsadmin targets another user's collection; everything else is the caller's own.
         const ownerId = interaction.commandName === 'flagsadmin' ? interaction.options.getUser('user')?.id : interaction.user.id;
         const pool = (ownerId && data.flagCollections[ownerId]) || [];
+        const matches = pool.filter((inst) => inst.name.toLowerCase().includes(q)).slice(0, 25).map((inst) => ({ name: flagInstanceLabel(inst), value: inst.id }));
+        await interaction.respond(matches);
+        return;
+      }
+      if (focused.name.startsWith('flag') && interaction.commandName === 'battle') {
+        const q = focused.value.toLowerCase();
+        const pool = data.flagCollections[interaction.user.id] || [];
         const matches = pool.filter((inst) => inst.name.toLowerCase().includes(q)).slice(0, 25).map((inst) => ({ name: flagInstanceLabel(inst), value: inst.id }));
         await interaction.respond(matches);
         return;
@@ -1185,6 +1468,28 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
         await interaction.reply({ content: `💡 ${buildFlagHint(pending)}`, ephemeral: true });
         return;
       }
+      if (id.startsWith('battle_accept:') || id.startsWith('battle_decline:')) {
+        const key = id.slice(id.indexOf(':') + 1);
+        const session = activeBattles.get(key);
+        if (!session || session.status !== 'pending') { await interaction.reply({ content: 'This challenge is no longer active.', ephemeral: true }); return; }
+        if (interaction.user.id !== session.b.id) { await interaction.reply({ content: 'Only the challenged player can respond to this.', ephemeral: true }); return; }
+        if (id.startsWith('battle_decline:')) {
+          activeBattles.delete(key);
+          await interaction.update({ content: `❌ <@${session.b.id}> declined the battle challenge.`, embeds: [], components: [] }).catch(() => {});
+          return;
+        }
+        session.status = 'accepted';
+        await interaction.update({ content: `⚔️ Battle accepted! Both <@${session.a.id}> and <@${session.b.id}>, run \`/battle team\` to pick your lineup (1-7 flags) — you have 3 minutes.`, embeds: [], components: [] }).catch(() => {});
+        setTimeout(() => {
+          const s = activeBattles.get(key);
+          if (s && s.status === 'accepted') {
+            activeBattles.delete(key);
+            const ch = client.channels.cache.get(s.channelId);
+            if (ch?.isTextBased?.()) ch.send(`⌛ The battle between <@${s.a.id}> and <@${s.b.id}> timed out — not both teams were submitted in time.`).catch(() => {});
+          }
+        }, 180000);
+        return;
+      }
     }
 
     if (!interaction.isChatInputCommand() || !interaction.guild) return;
@@ -1202,6 +1507,11 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
           '            catch one; redeem trades duplicates for a rarer\n' +
           '            flag, maybe even an event one)\n' +
           '/trade start/add/remove/cancel/history (trade caught flags)\n' +
+          '/battle challenge/team/cancel (battle another player with\n' +
+          '            up to 7 of your flags each — their HP/Attack and\n' +
+          '            special ability actually matter in the fight)\n' +
+          '/vc join/say/leave (join a voice channel and speak out loud\n' +
+          '            using text-to-speech)\n' +
           '/collector settings/info, /collector friend, /collector block\n' +
           '/flagsconfig (admins: set up the FlagsDex spawn channel)\n' +
           '/flagsadmin (admins: spawn/give any flag incl. historical\n' +
@@ -1216,6 +1526,9 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
           '/flagsadmin custom create/list/delete (make your own flag with\n' +
           '            a name and image, local to this server — behaves\n' +
           '            like a historical flag: admin spawn/give only)\n' +
+          '/flagsadmin admins add/remove/list (grant/revoke bot-admin\n' +
+          '            access to /flagsadmin & /flagsconfig for anyone,\n' +
+          '            even without real Discord Administrator permission)\n' +
           '/flagsdex about/achievements/rarities/ranking (how it\n' +
           '            works, unlockables, rarity tiers, and the full\n' +
           '            flag-by-flag ranking from rarest to most common)\n' +
@@ -1224,6 +1537,8 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
           '            show up on their own every couple of hours — both\n' +
           '            worth extra. Every flag has its own special ability,\n' +
           '            and /flags info is now public for everyone to see.\n' +
+          '🛡️ The Admin Ball (99,999 HP/Attack) is the strongest flag in\n' +
+          '            the game — admin-only to spawn/give AND to claim.\n' +
           '```',
       });
       return;
@@ -1555,6 +1870,124 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
       }
     }
 
+    if (name === 'battle') {
+      if (sub === 'challenge') {
+        const opponent = interaction.options.getUser('opponent');
+        if (opponent.bot) { await interaction.reply({ content: "You can't battle a bot.", ephemeral: true }); return; }
+        if (opponent.id === interaction.user.id) { await interaction.reply({ content: "You can't battle yourself.", ephemeral: true }); return; }
+        if (!(data.flagCollections[interaction.user.id] || []).length) { await interaction.reply({ content: "You don't have any caught flags to battle with yet.", ephemeral: true }); return; }
+        if (!(data.flagCollections[opponent.id] || []).length) { await interaction.reply({ content: `**${opponent.username}** doesn't have any caught flags yet.`, ephemeral: true, allowedMentions: { parse: [] } }); return; }
+        const key = battleKey(interaction.guild.id, interaction.user.id, opponent.id);
+        if (activeBattles.has(key)) { await interaction.reply({ content: 'There\'s already a pending or in-progress battle between you two.', ephemeral: true }); return; }
+        const session = {
+          key, guildId: interaction.guild.id, channelId: interaction.channelId, status: 'pending', createdAt: Date.now(),
+          a: { id: interaction.user.id, username: interaction.user.username, team: null },
+          b: { id: opponent.id, username: opponent.username, team: null },
+        };
+        activeBattles.set(key, session);
+        const row = new ActionRowBuilder().addComponents(
+          new ButtonBuilder().setCustomId(`battle_accept:${key}`).setLabel('Accept').setEmoji('⚔️').setStyle(ButtonStyle.Success),
+          new ButtonBuilder().setCustomId(`battle_decline:${key}`).setLabel('Decline').setStyle(ButtonStyle.Danger),
+        );
+        const embed = new EmbedBuilder().setTitle('⚔️ Battle challenge!').setColor(0xe67e22)
+          .setDescription(`<@${interaction.user.id}> has challenged <@${opponent.id}> to a flag battle!\n\n<@${opponent.id}>, click **Accept** below. Once accepted, both of you run \`/battle team\` to pick up to 7 flags each (in the order you want them to fight).`);
+        await interaction.reply({ embeds: [embed], components: [row], allowedMentions: { users: [opponent.id] } });
+        setTimeout(() => { if (activeBattles.get(key) === session && session.status === 'pending') activeBattles.delete(key); }, 120000);
+        return;
+      }
+      if (sub === 'cancel') {
+        const found = [...activeBattles.entries()].find(([, s]) => s.guildId === interaction.guild.id && (s.a.id === interaction.user.id || s.b.id === interaction.user.id));
+        if (!found) { await interaction.reply({ content: "You don't have a pending or in-progress battle.", ephemeral: true }); return; }
+        activeBattles.delete(found[0]);
+        const s = found[1];
+        const otherId = s.a.id === interaction.user.id ? s.b.id : s.a.id;
+        await interaction.reply({ content: `✅ Battle with <@${otherId}> cancelled.`, allowedMentions: { parse: [] } });
+        return;
+      }
+      if (sub === 'team') {
+        const session = [...activeBattles.values()].find((s) => s.guildId === interaction.guild.id && s.status === 'accepted' && (s.a.id === interaction.user.id || s.b.id === interaction.user.id));
+        if (!session) { await interaction.reply({ content: "You don't have an accepted battle waiting on your team right now — challenge someone with `/battle challenge` first.", ephemeral: true }); return; }
+        const side = session.a.id === interaction.user.id ? 'a' : 'b';
+        if (session[side].team) { await interaction.reply({ content: 'You already locked in your team for this battle.', ephemeral: true }); return; }
+        const ids = [1, 2, 3, 4, 5, 6, 7].map((n) => interaction.options.getString(`flag${n}`)).filter(Boolean);
+        const uniqueIds = new Set(ids);
+        if (uniqueIds.size !== ids.length) { await interaction.reply({ content: "You picked the same flag twice — pick 7 different ones from your collection.", ephemeral: true }); return; }
+        const pool = data.flagCollections[interaction.user.id] || [];
+        const team = [];
+        for (const flagId of ids) {
+          const inst = pool.find((i) => i.id === flagId);
+          if (!inst) { await interaction.reply({ content: "One of those flags isn't in your collection anymore — try again.", ephemeral: true }); return; }
+          team.push(inst);
+        }
+        session[side].team = team;
+        await interaction.reply({ content: `✅ Your lineup of **${team.length}** flag(s) is locked in: ${team.map((i) => flagInstanceLabel(i)).join(', ')}`, ephemeral: true, allowedMentions: { parse: [] } });
+        if (session.a.team && session.b.team) {
+          session.status = 'done';
+          activeBattles.delete(session.key);
+          const result = simulateBattle(session.a.team, session.b.team);
+          const lines = result.log.slice(0, 20);
+          const winnerText = result.winnerSide === 'draw'
+            ? "🤝 It's a **draw** — both teams were wiped out!"
+            : result.winnerSide === 'A'
+              ? `🏆 **${session.a.username}** wins, with **${result.remainingA}** flag(s) still standing!`
+              : `🏆 **${session.b.username}** wins, with **${result.remainingB}** flag(s) still standing!`;
+          const embed = new EmbedBuilder().setTitle(`⚔️ Battle: ${session.a.username} vs ${session.b.username}`).setColor(0xe67e22)
+            .setDescription(`${lines.join('\n')}\n\n${winnerText}`);
+          const channel = interaction.guild.channels.cache.get(session.channelId);
+          if (channel?.isTextBased?.()) await channel.send({ content: `<@${session.a.id}> <@${session.b.id}>`, embeds: [embed], allowedMentions: { users: [session.a.id, session.b.id] } }).catch(() => {});
+          else await interaction.followUp({ embeds: [embed] }).catch(() => {});
+        }
+        return;
+      }
+    }
+
+    if (name === 'vc') {
+      const noVoiceMsg = "🟥 Voice isn't set up on this bot yet — it needs the `@discordjs/voice`, `libsodium-wrappers`, `opusscript`, and `ffmpeg-static` npm packages installed (see the comment above `voiceLib` in bot.js).";
+      if (sub === 'join') {
+        if (!voiceLib) { await interaction.reply({ content: noVoiceMsg, ephemeral: true }); return; }
+        const target = interaction.options.getChannel('channel') || interaction.member.voice?.channel;
+        if (!target || target.type !== ChannelType.GuildVoice) { await interaction.reply({ content: 'Join a voice channel first, or pass one with `channel:`.', ephemeral: true }); return; }
+        const perms = target.permissionsFor(interaction.guild.members.me);
+        if (!perms?.has(PermissionsBitField.Flags.Connect) || !perms?.has(PermissionsBitField.Flags.Speak)) { await interaction.reply({ content: "🟥 I don't have permission to connect/speak in that channel.", ephemeral: true }); return; }
+        await interaction.deferReply();
+        try {
+          await joinVc(target);
+          await interaction.editReply(`✅ Joined **${target.name}**! Use \`/vc say\` to have me speak.`);
+        } catch (err) {
+          console.error('VC join error:', err);
+          await interaction.editReply('🟥 Failed to join that voice channel.');
+        }
+        return;
+      }
+      if (sub === 'leave') {
+        const entry = voiceConnections.get(interaction.guild.id);
+        if (!entry) { await interaction.reply({ content: "I'm not in a voice channel here.", ephemeral: true }); return; }
+        entry.connection.destroy();
+        voiceConnections.delete(interaction.guild.id);
+        await interaction.reply('👋 Left the voice channel.');
+        return;
+      }
+      if (sub === 'say') {
+        if (!voiceLib) { await interaction.reply({ content: noVoiceMsg, ephemeral: true }); return; }
+        const text = interaction.options.getString('text');
+        let entry = voiceConnections.get(interaction.guild.id);
+        if (!entry) {
+          const target = interaction.member.voice?.channel;
+          if (!target) { await interaction.reply({ content: "I'm not in a voice channel — join one yourself so I can hop in, or run `/vc join` first.", ephemeral: true }); return; }
+          const perms = target.permissionsFor(interaction.guild.members.me);
+          if (!perms?.has(PermissionsBitField.Flags.Connect) || !perms?.has(PermissionsBitField.Flags.Speak)) { await interaction.reply({ content: "🟥 I don't have permission to connect/speak in that channel.", ephemeral: true }); return; }
+          await interaction.deferReply();
+          try { entry = await joinVc(target); } catch (err) { console.error('VC join error:', err); await interaction.editReply('🟥 Failed to join your voice channel.'); return; }
+          await interaction.editReply(`🔊 Joined **${target.name}** — speaking now...`);
+        } else {
+          const chName = interaction.guild.channels.cache.get(entry.connection.joinConfig.channelId)?.name || 'voice chat';
+          await interaction.reply(`🔊 Speaking in **${chName}**...`);
+        }
+        enqueueSpeech(interaction.guild, text).catch((err) => console.error('TTS error:', err));
+        return;
+      }
+    }
+
     if (name === 'collector') {
       const group = interaction.options.getSubcommandGroup(false);
       const sub = interaction.options.getSubcommand();
@@ -1637,7 +2070,7 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
     }
 
     if (name === 'flagsconfig') {
-      if (!interaction.member.permissions.has(PermissionsBitField.Flags.Administrator)) { await interaction.reply({ content: '🟥 Admins only.', ephemeral: true }); return; }
+      if (!hasFlagAdmin(interaction.member)) { await interaction.reply({ content: '🟥 Admins only.', ephemeral: true }); return; }
       const sub = interaction.options.getSubcommand();
       const cfg = data.flagConfig;
 
@@ -1682,7 +2115,7 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
     }
 
     if (name === 'flagsadmin') {
-      if (!interaction.member.permissions.has(PermissionsBitField.Flags.Administrator)) { await interaction.reply({ content: '🟥 Admins only.', ephemeral: true }); return; }
+      if (!hasFlagAdmin(interaction.member)) { await interaction.reply({ content: '🟥 Admins only.', ephemeral: true }); return; }
       const group = interaction.options.getSubcommandGroup(false);
       const sub = interaction.options.getSubcommand();
       const guild = interaction.guild;
@@ -1848,6 +2281,27 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
         }
       }
 
+      if (group === 'admins') {
+        const list = (data.flagBotAdmins ??= []);
+        if (sub === 'add') {
+          const target = interaction.options.getUser('user');
+          if (!list.includes(target.id)) { list.push(target.id); saveData(data); }
+          await interaction.reply({ content: `✅ <@${target.id}> can now use \`/flagsadmin\`/\`/flagsconfig\` and claim the Admin Ball here.`, allowedMentions: { parse: [] } });
+          return;
+        }
+        if (sub === 'remove') {
+          const target = interaction.options.getUser('user');
+          data.flagBotAdmins = list.filter((id) => id !== target.id);
+          saveData(data);
+          await interaction.reply({ content: `✅ Revoked <@${target.id}>'s bot-admin access.`, allowedMentions: { parse: [] } });
+          return;
+        }
+        if (sub === 'list') {
+          await interaction.reply({ content: list.length ? `Bot admins: ${list.map((id) => `<@${id}>`).join(', ')}` : 'No extra bot admins — only real server Administrators can use this.', ephemeral: true, allowedMentions: { parse: [] } });
+          return;
+        }
+      }
+
       if (sub === 'spawn') {
         if (!data.flagConfig.channelId) { await interaction.reply({ content: 'Set a spawn channel first with `/flagsconfig channel`.', ephemeral: true }); return; }
         const countryName = interaction.options.getString('country');
@@ -1876,7 +2330,7 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
           if (!forced) { await interaction.reply({ content: `Couldn't find a country or historical flag named "${countryName}".`, ephemeral: true }); return; }
         }
         if (forced && forcedEventTag) forced = { ...forced, fromEvent: forcedEventTag };
-        const label = forced ? `**${forced.name}**${forced.historical ? ' 🏺 (historical)' : ''}${forced.prismatic ? ' 🌈 (prismatic)' : ''}${forcedEventTag ? ` 📅 (${forcedEventTag})` : ''}` : 'a random flag';
+        const label = forced ? `**${forced.name}**${forced.historical ? ' 🏺 (historical)' : ''}${forced.prismatic ? ' 🌈 (prismatic)' : ''}${forced.adminOnly ? ' 🛡️ (admin-only — non-admins can\'t catch it)' : ''}${forcedEventTag ? ` 📅 (${forcedEventTag})` : ''}` : 'a random flag';
         await interaction.reply({ content: `🌍 Force-spawning ${amount > 1 ? `**${amount}x** ` : ''}${label}${amount > 1 ? ' in a row' : ''}...`, ephemeral: true });
         for (let i = 0; i < amount; i += 1) {
           await spawnFlag(guild, data.flagConfig.channelId, forced, specialOpt === null ? undefined : specialOpt);
@@ -1891,12 +2345,16 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
         const countryName = interaction.options.getString('country');
         const country = findAnyFlagByName(countryName);
         if (!country) { await interaction.reply({ content: `Couldn't find a country or historical flag named "${countryName}".`, ephemeral: true }); return; }
+        if (country.adminOnly) {
+          const targetMember = await guild.members.fetch(target.id).catch(() => null);
+          if (!hasFlagAdmin(targetMember)) { await interaction.reply({ content: `🟥 **${target.username}** isn't an admin here, so they can't hold the Admin Ball. Grant them bot-admin access first with \`/flagsadmin admins add\`.`, ephemeral: true, allowedMentions: { parse: [] } }); return; }
+        }
         const special = interaction.options.getBoolean('special') || false;
         const instance = { id: `f_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`, code: country.code, name: country.name, special, caughtAt: Date.now(), favorite: false };
         (data.flagCollections[target.id] ??= []).push(instance);
         const newlyUnlocked = checkAchievements(target.id);
         saveData(data);
-        await interaction.reply({ content: `✅ Gave **${target.username}** ${special ? '✨ ' : ''}**${country.name}**${country.historical ? ' 🏺' : ''}${country.prismatic ? ' 🌈' : ''}.`, allowedMentions: { parse: [] } });
+        await interaction.reply({ content: `✅ Gave **${target.username}** ${special ? '✨ ' : ''}**${country.name}**${country.historical ? ' 🏺' : ''}${country.prismatic ? ' 🌈' : ''}${country.adminOnly ? ' 🛡️' : ''}.`, allowedMentions: { parse: [] } });
         if (newlyUnlocked.length) await interaction.followUp({ content: `<@${target.id}>`, embeds: [achievementUnlockEmbed(target, newlyUnlocked)], allowedMentions: { users: [target.id] } }).catch(() => {});
         return;
       }
@@ -2053,7 +2511,8 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
           if (g) g.names.push(c.name);
         }
         const lines = [
-          `🌈 **${PRISMATIC_TIER.name}** — worth **${PRISMATIC_TIER.value}**. ${PRISMATIC_FLAGS.length} flags: ${PRISMATIC_FLAGS.map((f) => f.name).join(', ')}. Can spawn naturally, but the odds are about **${(PRISMATIC_SPAWN_CHANCE * 100).toFixed(2)}%** per spawn — by far the rarest thing in the game.`,
+          `🛡️ **${ADMIN_TIER.name}** — worth **${ADMIN_TIER.value}**, ${ADMIN_TIER.hp[0]} HP / ${ADMIN_TIER.atk[0]} Attack. ${ADMIN_FLAGS.length} flag: ${ADMIN_FLAGS.map((f) => f.name).join(', ')}. Never spawns naturally, and only an admin can claim it (see \`/flagsadmin admins\`) — the single strongest thing in the game.`,
+          `🌈 **${PRISMATIC_TIER.name}** — worth **${PRISMATIC_TIER.value}**. ${PRISMATIC_FLAGS.length} flags: ${PRISMATIC_FLAGS.map((f) => f.name).join(', ')}. Can spawn naturally, but the odds are about **${(PRISMATIC_SPAWN_CHANCE * 100).toFixed(2)}%** per spawn.`,
           `🏺 **Mythic (Historical)** — worth **${HISTORICAL_TIER.value}**. ${HISTORICAL_FLAGS.length} flags, admin-only (never spawn naturally — see \`/flagsadmin spawn\`/\`give\`).`,
         ];
         for (const g of groups) {
@@ -2061,7 +2520,7 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
           const shown = g.names.slice(0, 12).join(', ');
           lines.push(`${g.tier.emoji} **${g.tier.name}** — worth **${g.tier.value}**. ${g.names.length} flag(s): ${shown}${g.names.length > 12 ? `, +${g.names.length - 12} more` : ''}`);
         }
-        const rankTotal = PRISMATIC_FLAGS.length + HISTORICAL_FLAGS.length + COUNTRIES.length;
+        const rankTotal = ADMIN_FLAGS.length + PRISMATIC_FLAGS.length + HISTORICAL_FLAGS.length + COUNTRIES.length;
         const embed = new EmbedBuilder().setTitle('🌍 FlagsDex rarity tiers — rarest to most common').setColor(0x9b59b6)
           .setDescription(`${lines.join('\n\n')}\n\nEvery flag also has its own numbered rank, **T1** (the single rarest) through **T${rankTotal}** (the single most common) — check \`/flags info\` on any of yours to see its exact rank, or \`/flagsdex ranking\` for the full ordered list.\n✨ Shiny triples a flag's worth, catching one during an event doubles it again, and 🥚 Easter eggs (which fire on their own every couple of hours) also double it.\n🔁 Got duplicates? \`/flags redeem\` trades some in for a rarer one.`);
         await interaction.reply({ embeds: [embed] });
