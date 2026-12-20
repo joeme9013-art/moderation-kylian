@@ -1955,7 +1955,7 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
           await interaction.editReply(`✅ Joined **${target.name}**! Use \`/vc say\` to have me speak.`);
         } catch (err) {
           console.error('VC join error:', err);
-          await interaction.editReply('🟥 Failed to join that voice channel.');
+          await interaction.editReply(`🟥 Failed to join that voice channel: \`${String(err?.message || err).slice(0, 300)}\``);
         }
         return;
       }
@@ -1977,7 +1977,7 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
           const perms = target.permissionsFor(interaction.guild.members.me);
           if (!perms?.has(PermissionsBitField.Flags.Connect) || !perms?.has(PermissionsBitField.Flags.Speak)) { await interaction.reply({ content: "🟥 I don't have permission to connect/speak in that channel.", ephemeral: true }); return; }
           await interaction.deferReply();
-          try { entry = await joinVc(target); } catch (err) { console.error('VC join error:', err); await interaction.editReply('🟥 Failed to join your voice channel.'); return; }
+          try { entry = await joinVc(target); } catch (err) { console.error('VC join error:', err); await interaction.editReply(`🟥 Failed to join your voice channel: \`${String(err?.message || err).slice(0, 300)}\``); return; }
           await interaction.editReply(`🔊 Joined **${target.name}** — speaking now...`);
         } else {
           const chName = interaction.guild.channels.cache.get(entry.connection.joinConfig.channelId)?.name || 'voice chat';
