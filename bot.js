@@ -139,7 +139,7 @@ const { AsyncLocalStorage } = require('async_hooks');
 const guildContext = new AsyncLocalStorage();
 const GUILD_KEYS = [
   'flagConfig', 'flagCollections', 'flagBlacklist', 'flagFriends', 'flagBlocked', 'flagTradeHistory', 'flagRarity', 'flagPrivate', 'flagAchievements', 'flagGivenCount',
-  'flagEvents', 'flagActiveEvent', 'flagEventHistory', 'flagLuck', 'flagCustom', 'flagBotAdmins',
+  'flagEvents', 'flagActiveEvent', 'flagEventHistory', 'flagLuck', 'flagCustom', 'flagBotAdmins', 'flagCatchSeq',
 ];
 function newGuildStore() {
   return {
@@ -160,6 +160,7 @@ function newGuildStore() {
     flagLuck: null, // { multiplier: 2|4|8, until, startedAt } or null — `until: null` means indefinite, same convention as flagActiveEvent
     flagCustom: {}, // code ('custom:<name>') -> { name, code, imageUrl, addedBy, at } — admin-made flags local to this server, behave like historical ones (admin spawn/give only)
     flagBotAdmins: [], // [userId,...] — users granted bot-admin access via /flagsadmin admins add, on top of anyone with real Discord Administrator permission
+    flagCatchSeq: 0, // running counter for each caught flag's serial/"dex" number — same idea as real Ballsdex's `ball.pk` catch-order id, shown as `#<hex>` on every catch
   };
 }
 function currentGuildId() { return guildContext.getStore()?.guildId || '__global__'; }
@@ -819,11 +820,31 @@ function baseStatsFor(code) {
 }
 function statsForInstance(inst) {
   const base = baseStatsFor(inst.code);
-  let mult = 1;
-  if (inst.special) mult *= 1.2;
-  if (inst.fromEvent) mult *= 1.1;
-  if (inst.easterEgg) mult *= 1.15;
-  return { hp: Math.round(base.hp * mult), atk: Math.round(base.atk * mult) };
+  let hpMult = 1;
+  let atkMult = 1;
+  if (inst.special) { hpMult *= 1.2; atkMult *= 1.2; }
+  if (inst.fromEvent) { hpMult *= 1.1; atkMult *= 1.1; }
+  if (inst.easterEgg) { hpMult *= 1.15; atkMult *= 1.15; }
+  // Real Ballsdex rolls an independent +/-20% attack_bonus and health_bonus
+  // on every single catch (so two copies of the same ball are never
+  // perfectly identical) and shows them in the catch message — same idea
+  // here via rollStatBonus(), applied separately per stat.
+  if (inst.healthBonus) hpMult *= 1 + inst.healthBonus / 100;
+  if (inst.attackBonus) atkMult *= 1 + inst.attackBonus / 100;
+  return { hp: Math.max(1, Math.round(base.hp * hpMult)), atk: Math.max(1, Math.round(base.atk * atkMult)) };
+}
+// -20..+20 inclusive, matching real Ballsdex's default max_attack_bonus/
+// max_health_bonus of 20%.
+function rollStatBonus() { return Math.floor(Math.random() * 41) - 20; }
+// The `(#<hex>, +X%/-Y%)` tag real Ballsdex appends to every catch message —
+// `serial` is this flag's catch-order number (this guild's running
+// flagCatchSeq counter at the moment it was caught), shown in hex same as
+// Ballsdex's `ball.pk:0X`.
+function catchTag(inst) {
+  const hex = (inst.serial || 0).toString(16).toUpperCase();
+  const atkSign = inst.attackBonus >= 0 ? '+' : '';
+  const hpSign = inst.healthBonus >= 0 ? '+' : '';
+  return `\`(#${hex}, ${atkSign}${inst.attackBonus || 0}%/${hpSign}${inst.healthBonus || 0}%)\``;
 }
 
 // Every flag has its own flavor special ability — deterministic per code
@@ -1091,6 +1112,37 @@ function buildFlagHint(pending) {
   return `Starts with **${pending.name.trim()[0].toUpperCase()}**, ${letters} letters${words > 1 ? ` across ${words} words` : ''}.`;
 }
 
+// Random spawn announcements — real Ballsdex ships one configurable spawn
+// line ("A wild {collectible} appeared!") that admins can expand into a
+// weighted random pool via its admin panel; here that pool is just built
+// in, so every spawn picks a different flavor line without any setup.
+const SPAWN_MESSAGES = [
+  '🌍 A wild flag appeared!',
+  '🚩 Catch this before someone else does!',
+  '👀 Look, a flag spawned — grab it before someone does!',
+  '✨ A new flag has appeared, quick!',
+  '🏁 A flag just showed up — be the first to catch it!',
+  "🎯 Someone's about to snag this one... will it be you?",
+  '📢 Heads up — a flag just spawned!',
+  '🪧 A flag has appeared out of nowhere!',
+  "⚡ Quick, a flag appeared — don't let it get away!",
+  '🔎 A flag was spotted nearby!',
+  '🌐 A flag has entered the channel!',
+  '🏆 First to type its name gets to keep it!',
+  "💨 A flag zoomed in — catch it before it's gone!",
+  '🎉 A flag showed up! Type its name or hit Catch!',
+];
+const EASTER_EGG_SPAWN_MESSAGES = [
+  '🥚 A secret Easter egg flag appeared!',
+  '🥚 Something rare just hatched here — catch it fast!',
+  '🥚 An Easter egg flag snuck in, worth double!',
+  '🥚 A hidden Easter egg has appeared out of nowhere!',
+];
+function randomSpawnTitle(isEasterEgg) {
+  const pool = isEasterEgg ? EASTER_EGG_SPAWN_MESSAGES : SPAWN_MESSAGES;
+  return pool[Math.floor(Math.random() * pool.length)];
+}
+
 async function spawnFlag(guild, channelId, forcedCountry, forcedSpecial, isEasterEgg) {
   const channel = guild.channels.cache.get(channelId);
   if (!channel?.isTextBased?.()) return;
@@ -1103,7 +1155,7 @@ async function spawnFlag(guild, channelId, forcedCountry, forcedSpecial, isEaste
     eventLine = `\n📅 Part of the **${country.fromEvent}** event — worth more!${tmpl?.flavor ? ` _${tmpl.flavor}_` : ''}`;
   }
   if (isEasterEgg) eventLine += '\n🥚 A secret **Easter egg** flag — worth double!';
-  const embed = new EmbedBuilder().setTitle(isEasterEgg ? '🥚 A secret Easter egg flag appeared!' : '🌍 A wild flag appeared!').setDescription(tipLine + eventLine).setColor(isEasterEgg ? 0xe67e22 : 0x2ecc71).setImage('attachment://flag.png');
+  const embed = new EmbedBuilder().setTitle(randomSpawnTitle(isEasterEgg)).setDescription(tipLine + eventLine).setColor(isEasterEgg ? 0xe67e22 : 0x2ecc71).setImage('attachment://flag.png');
   let files = [];
   const pixelated = await renderPixelatedFlag(country.code);
   if (pixelated) {
@@ -1130,14 +1182,20 @@ async function finalizeCatch(guildId, user, pending, member) {
   runtime.pendingByMessage.delete(pending.messageId);
   const uid = user.id;
   const list = (data.flagCollections[uid] ??= []);
-  const instance = { id: `f_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`, code: pending.code, name: pending.name, special: pending.special, fromEvent: pending.fromEvent || null, easterEgg: pending.easterEgg || false, caughtAt: Date.now(), favorite: false };
+  data.flagCatchSeq = (data.flagCatchSeq || 0) + 1;
+  const instance = {
+    id: `f_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`, code: pending.code, name: pending.name, special: pending.special,
+    fromEvent: pending.fromEvent || null, easterEgg: pending.easterEgg || false, serial: data.flagCatchSeq,
+    attackBonus: rollStatBonus(), healthBonus: rollStatBonus(), caughtAt: Date.now(), favorite: false,
+  };
   list.push(instance);
   const newlyUnlocked = checkAchievements(uid);
   saveData(data);
   const tier = rarityTierFor(instance.code);
   const value = flagValue(instance);
   const tmpl = instance.fromEvent ? data.flagEvents[instance.fromEvent] : null;
-  const lines = [pending.special ? 'A **shiny** catch — lucky!' : 'Added to their collection.'];
+  const lines = [catchTag(instance)];
+  lines.push(pending.special ? 'A **shiny** catch — lucky!' : 'Added to their collection.');
   lines.push(`${tier.emoji} **${tier.name}** — worth **${value}**.`);
   if (instance.fromEvent) lines.push(`📅 From the **${instance.fromEvent}** event!${tmpl?.flavor ? ` _${tmpl.flavor}_` : ''}`);
   if (instance.easterEgg) lines.push('🥚 A secret **Easter egg** catch — worth double!');
@@ -1252,7 +1310,10 @@ setInterval(() => {
   }
 }, 20 * 1000);
 
-function flagInstanceLabel(inst) { return `${inst.special ? '✨ ' : ''}${inst.easterEgg ? '🥚 ' : ''}${inst.name} (#${inst.id.slice(-5)})`; }
+function flagInstanceLabel(inst) {
+  const num = inst.serial ? `#${inst.serial.toString(16).toUpperCase()}` : `#${inst.id.slice(-5)}`;
+  return `${inst.special ? '✨ ' : ''}${inst.easterEgg ? '🥚 ' : ''}${inst.name} (${num})`;
+}
 function findAnyFlagByName(name) {
   return COUNTRIES.find((c) => c.name === name)
     || HISTORICAL_FLAGS.find((c) => c.name === name)
@@ -1584,7 +1645,7 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
             { name: `${ability.emoji} Ability`, value: `**${ability.name}** — ${ability.desc}`, inline: false },
             { name: 'Favorite', value: inst.favorite ? 'Yes ⭐' : 'No', inline: true },
             { name: 'From event', value: inst.fromEvent ? `📅 ${inst.fromEvent}` : (inst.easterEgg ? '🥚 Easter egg' : '—'), inline: true },
-            { name: 'ID', value: `#${inst.id.slice(-5)}`, inline: true },
+            { name: 'Catch #', value: catchTag(inst), inline: true },
           );
         // Shown openly, not ephemerally — a card is something to show off, not
         // a private detail only the owner can see.
@@ -1733,7 +1794,11 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
           }
         }
         const special = Math.random() < 0.05; // a guaranteed upgrade gets a boosted shiny shot
-        const instance = { id: `f_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`, code: rewardCountry.code, name: rewardCountry.name, special, fromEvent, caughtAt: Date.now(), favorite: false };
+        data.flagCatchSeq = (data.flagCatchSeq || 0) + 1;
+        const instance = {
+          id: `f_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`, code: rewardCountry.code, name: rewardCountry.name, special, fromEvent,
+          serial: data.flagCatchSeq, attackBonus: rollStatBonus(), healthBonus: rollStatBonus(), caughtAt: Date.now(), favorite: false,
+        };
         list.push(instance);
         const newlyUnlocked = checkAchievements(interaction.user.id);
         saveData(data);
@@ -2350,7 +2415,11 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
           if (!hasFlagAdmin(targetMember)) { await interaction.reply({ content: `🟥 **${target.username}** isn't an admin here, so they can't hold the Admin Ball. Grant them bot-admin access first with \`/flagsadmin admins add\`.`, ephemeral: true, allowedMentions: { parse: [] } }); return; }
         }
         const special = interaction.options.getBoolean('special') || false;
-        const instance = { id: `f_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`, code: country.code, name: country.name, special, caughtAt: Date.now(), favorite: false };
+        data.flagCatchSeq = (data.flagCatchSeq || 0) + 1;
+        const instance = {
+          id: `f_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`, code: country.code, name: country.name, special,
+          serial: data.flagCatchSeq, attackBonus: rollStatBonus(), healthBonus: rollStatBonus(), caughtAt: Date.now(), favorite: false,
+        };
         (data.flagCollections[target.id] ??= []).push(instance);
         const newlyUnlocked = checkAchievements(target.id);
         saveData(data);
@@ -2379,7 +2448,7 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
               { name: '❤️ HP / ⚔️ Attack', value: `${stats.hp} / ${stats.atk}`, inline: true },
               { name: `${ability.emoji} Ability`, value: `**${ability.name}** — ${ability.desc}`, inline: false },
               { name: 'From event', value: inst.fromEvent ? `📅 ${inst.fromEvent}` : (inst.easterEgg ? '🥚 Easter egg' : '—'), inline: true },
-              { name: 'ID', value: `#${inst.id.slice(-5)}`, inline: true },
+              { name: 'Catch #', value: catchTag(inst), inline: true },
             );
           // Public on purpose — showing off a card is the point.
           await interaction.reply({ embeds: [embed], allowedMentions: { parse: [] } });
