@@ -137,29 +137,40 @@ const DATA_FILE = process.env.RAILWAY_VOLUME_MOUNT_PATH
 // ============================================================
 const { AsyncLocalStorage } = require('async_hooks');
 const guildContext = new AsyncLocalStorage();
-const GUILD_KEYS = [
-  'flagConfig', 'flagCollections', 'flagBlacklist', 'flagFriends', 'flagBlocked', 'flagTradeHistory', 'flagRarity', 'flagPrivate', 'flagAchievements', 'flagGivenCount',
-  'flagEvents', 'flagActiveEvent', 'flagEventHistory', 'flagLuck', 'flagCustom', 'flagBotAdmins', 'flagCatchSeq',
-];
+// Genuinely per-server settings — each server's admins tune these
+// independently (spawn channel, local moderation, local rarity tuning,
+// local custom flags, local bot-admin grants).
+const GUILD_KEYS = ['flagConfig', 'flagBlacklist', 'flagTradeHistory', 'flagRarity', 'flagLuck', 'flagCustom', 'flagBotAdmins'];
+// Everything about a PERSON (their collection, friends/blocks, privacy,
+// achievements) or a bot-wide EVENT now lives here instead of nested under
+// one server — so adding the bot to a new server no longer "loses" your
+// catches, and an event run anywhere is visible everywhere. See
+// migrateGuildScopedToGlobal() in loadData() for the one-time upgrade from
+// older saves that had these nested per-guild.
+const GLOBAL_KEYS = ['flagCollections', 'flagFriends', 'flagBlocked', 'flagPrivate', 'flagAchievements', 'flagGivenCount', 'flagEvents', 'flagActiveEvent', 'flagEventHistory', 'flagCatchSeq'];
 function newGuildStore() {
   return {
     // FlagsDex (Ballsdex-style collect/catch/trade game, reskinned to country flags)
     flagConfig: { channelId: null, enabled: false, minMinutes: 10, maxMinutes: 15, tips: true, lockdown: false },
-    flagCollections: {}, // userId -> [{ id, code, name, special, caughtAt, favorite }]
     flagBlacklist: {}, // userId -> { reason, by, at }
-    flagFriends: {}, // userId -> [userId,...]
-    flagBlocked: {}, // userId -> [userId,...]
     flagTradeHistory: {}, // userId -> [{ withUserId, gave: [code,...], got: [code,...], at }] (capped)
     flagRarity: {}, // countryCode -> spawn weight override (default 10)
-    flagPrivate: {}, // userId -> true if they've hidden their collection from others
-    flagAchievements: {}, // userId -> [achievementId,...] unlocked
-    flagGivenCount: {}, // userId -> how many flags they've given away for free (for the Generous achievement)
-    flagEvents: {}, // name -> { names: [countryName,...], chance } — reusable event templates admins build once and start again later
-    flagActiveEvent: null, // { name, until, startedAt } or null — `until: null` means indefinite (runs until manually stopped)
-    flagEventHistory: [], // [{ name, startedAt, endedAt }] — past runs of an event, most recent first (capped), so a finished event is easy to find and start again
     flagLuck: null, // { multiplier: 2|4|8, until, startedAt } or null — `until: null` means indefinite, same convention as flagActiveEvent
     flagCustom: {}, // code ('custom:<name>') -> { name, code, imageUrl, addedBy, at } — admin-made flags local to this server, behave like historical ones (admin spawn/give only)
     flagBotAdmins: [], // [userId,...] — users granted bot-admin access via /flagsadmin admins add, on top of anyone with real Discord Administrator permission
+  };
+}
+function newGlobalStore() {
+  return {
+    flagCollections: {}, // userId -> [{ id, code, name, special, caughtAt, favorite }] — follows the person across every server the bot is in
+    flagFriends: {}, // userId -> [userId,...]
+    flagBlocked: {}, // userId -> [userId,...]
+    flagPrivate: {}, // userId -> true if they've hidden their collection from others
+    flagAchievements: {}, // userId -> [achievementId,...] unlocked
+    flagGivenCount: {}, // userId -> how many flags they've given away for free (for the Generous achievement)
+    flagEvents: {}, // name -> { names: [countryName,...], chance } — reusable event templates, shared bot-wide
+    flagActiveEvent: null, // { name, until, startedAt } or null — `until: null` means indefinite (runs until manually stopped); running everywhere at once, not just the server that started it
+    flagEventHistory: [], // [{ name, startedAt, endedAt }] — past runs of an event, most recent first (capped), so a finished event is easy to find and start again
     flagCatchSeq: 0, // running counter for each caught flag's serial/"dex" number — same idea as real Ballsdex's `ball.pk` catch-order id, shown as `#<hex>` on every catch
   };
 }
@@ -174,11 +185,86 @@ function hasFlagAdmin(member) {
 }
 function installGuildAccessors(obj) {
   obj.guilds ??= {};
+  obj.global ??= newGlobalStore();
   const store = () => (obj.guilds[currentGuildId()] ??= newGuildStore());
   for (const key of GUILD_KEYS) {
     Object.defineProperty(obj, key, { get: () => store()[key], set: (v) => { store()[key] = v; }, enumerable: false, configurable: true });
   }
+  // Global keys skip the per-guild store entirely and read/write straight
+  // to obj.global — same person/same event everywhere the bot is in.
+  for (const key of GLOBAL_KEYS) {
+    Object.defineProperty(obj, key, { get: () => obj.global[key], set: (v) => { obj.global[key] = v; }, enumerable: false, configurable: true });
+  }
   return obj;
+}
+// One-time upgrade for saves made before flagCollections/flagFriends/etc.
+// became global: merges each existing guild's old per-key data forward
+// into the new shared `global` store, so nobody's catches, friends,
+// achievements or events vanish the first time this version boots.
+// Guarded by the caller on `!raw.global` so it only ever runs once.
+function migrateGuildScopedToGlobal(guilds, global) {
+  for (const gid of Object.keys(guilds)) {
+    const g = guilds[gid];
+    if (!g) continue;
+    if (g.flagCollections) {
+      for (const uid of Object.keys(g.flagCollections)) {
+        const mine = (global.flagCollections[uid] ??= []);
+        const seen = new Set(mine.map((i) => i.id));
+        for (const inst of g.flagCollections[uid] || []) if (!seen.has(inst.id)) { mine.push(inst); seen.add(inst.id); }
+      }
+    }
+    if (g.flagFriends) {
+      for (const uid of Object.keys(g.flagFriends)) {
+        const mine = (global.flagFriends[uid] ??= []);
+        for (const fid of g.flagFriends[uid] || []) if (!mine.includes(fid)) mine.push(fid);
+      }
+    }
+    if (g.flagBlocked) {
+      for (const uid of Object.keys(g.flagBlocked)) {
+        const mine = (global.flagBlocked[uid] ??= []);
+        for (const bid of g.flagBlocked[uid] || []) if (!mine.includes(bid)) mine.push(bid);
+      }
+    }
+    if (g.flagPrivate) {
+      for (const uid of Object.keys(g.flagPrivate)) {
+        if (!(uid in global.flagPrivate)) global.flagPrivate[uid] = g.flagPrivate[uid];
+      }
+    }
+    if (g.flagAchievements) {
+      for (const uid of Object.keys(g.flagAchievements)) {
+        const mine = (global.flagAchievements[uid] ??= []);
+        for (const a of g.flagAchievements[uid] || []) if (!mine.includes(a)) mine.push(a);
+      }
+    }
+    if (g.flagGivenCount) {
+      for (const uid of Object.keys(g.flagGivenCount)) {
+        global.flagGivenCount[uid] = (global.flagGivenCount[uid] || 0) + (g.flagGivenCount[uid] || 0);
+      }
+    }
+    if (g.flagEvents) {
+      for (const name of Object.keys(g.flagEvents)) {
+        if (!(name in global.flagEvents)) global.flagEvents[name] = g.flagEvents[name];
+      }
+    }
+    if (g.flagEventHistory && g.flagEventHistory.length) {
+      global.flagEventHistory = (global.flagEventHistory || []).concat(g.flagEventHistory);
+    }
+    if (g.flagActiveEvent && !global.flagActiveEvent) {
+      global.flagActiveEvent = g.flagActiveEvent;
+    }
+    if (typeof g.flagCatchSeq === 'number') {
+      global.flagCatchSeq = Math.max(global.flagCatchSeq || 0, g.flagCatchSeq);
+    }
+    // Clean up the now-redundant per-guild copies so old duplicate data
+    // doesn't keep sitting in the save file.
+    delete g.flagCollections; delete g.flagFriends; delete g.flagBlocked; delete g.flagPrivate;
+    delete g.flagAchievements; delete g.flagGivenCount; delete g.flagEvents; delete g.flagActiveEvent;
+    delete g.flagEventHistory; delete g.flagCatchSeq;
+  }
+  // Keep history sane after merging multiple guilds' pasts together.
+  if (global.flagEventHistory && global.flagEventHistory.length > 50) {
+    global.flagEventHistory = global.flagEventHistory.slice(-50);
+  }
 }
 function loadData() {
   // Always start from one fully-defaulted shape and merge whatever was
@@ -188,9 +274,13 @@ function loadData() {
   // very first deploy ever — otherwise starts from a bare object with
   // missing keys, which throws the first time any of them is touched).
   const raw = fs.existsSync(DATA_FILE) ? JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')) : {};
-  const p = { guilds: raw.guilds || {} };
+  const p = { guilds: raw.guilds || {}, global: { ...newGlobalStore(), ...(raw.global || {}) } };
   // Every server store always has the full default shape (no missing keys).
   for (const gid of Object.keys(p.guilds)) p.guilds[gid] = { ...newGuildStore(), ...p.guilds[gid] };
+  // First boot after the global-data update: fold every guild's old
+  // per-key data (collections, friends, events, ...) into the new shared
+  // store once, so nothing gets silently dropped.
+  if (!raw.global) migrateGuildScopedToGlobal(p.guilds, p.global);
   return installGuildAccessors(p);
 }
 // ------------------------------------------------------------
@@ -709,6 +799,18 @@ function nextSpawnDelayMs(cfg) {
 // Keyed by a stable pair key so either participant's commands find it.
 const activeTrades = new Map();
 function tradeKey(guildId, idA, idB) { return [guildId, ...[idA, idB].sort()].join(':'); }
+// Anti-dupe guard, modeled on real Ballsdex's `BallInstance.locked`: once a
+// flag instance is offered in a trade, it's locked so it can't also be
+// offered in a second trade (or given away) at the same time — without
+// this, finalizing two trades that both include the same instance would
+// hand it to both partners instead of just one. Runtime-only, like the
+// trade sessions themselves — nothing to persist, since a dropped session
+// is never resumed after a restart anyway.
+const lockedInstanceIds = new Set();
+function unlockSessionItems(session) {
+  for (const inst of session.itemsA) lockedInstanceIds.delete(inst.id);
+  for (const inst of session.itemsB) lockedInstanceIds.delete(inst.id);
+}
 
 // Active battle sessions (/battle) — runtime-only, never persisted, same
 // pair-key convention as trades. `status`: 'pending' (challenge sent, not
@@ -1240,14 +1342,30 @@ async function handleFlagMessage(message) {
   }
 }
 
+// Events are global now (one run, visible in every server at once), so
+// "event ended" has to reach every server that's set up a spawn channel,
+// not just whichever one happened to notice the expiry first. Loops each
+// guild under its own guildContext so data.flagConfig (still per-guild)
+// resolves correctly for each one.
+function broadcastToAllConfiguredChannels(text) {
+  for (const guild of client.guilds.cache.values()) {
+    guildContext.run({ guildId: guild.id }, () => {
+      const channelId = data.flagConfig?.channelId;
+      if (!channelId) return;
+      const channel = guild.channels.cache.get(channelId);
+      if (channel?.isTextBased?.()) channel.send(text).catch(() => {});
+    });
+  }
+}
 // Ends the currently-running event (if any) and files it into
 // flagEventHistory so it's easy to find and start again later — the
 // template itself (data.flagEvents[name]) is never touched here, so it
 // stays reusable regardless of why this run ended. Called both when an
 // admin runs `/flagsadmin event stop` and when a timed event's `until`
 // is reached on its own (an indefinite event, `until: null`, only ever
-// ends this way via the manual stop).
-function endActiveEvent(guild, reason) {
+// ends this way via the manual stop). Events are global, so this takes no
+// guild anymore — it announces to every server that has a spawn channel set.
+function endActiveEvent(reason) {
   const active = data.flagActiveEvent;
   if (!active) return;
   const history = (data.flagEventHistory ??= []);
@@ -1255,11 +1373,8 @@ function endActiveEvent(guild, reason) {
   if (history.length > 20) history.length = 20;
   data.flagActiveEvent = null;
   saveData(data);
-  if (reason === 'expired' && guild && data.flagConfig.channelId) {
-    const channel = guild.channels.cache.get(data.flagConfig.channelId);
-    if (channel?.isTextBased?.()) {
-      channel.send(`⏳ The **${active.name}** event has ended. Check \`/flagsadmin event history\` to start it again whenever you want.`).catch(() => {});
-    }
+  if (reason === 'expired') {
+    broadcastToAllConfiguredChannels(`⏳ The **${active.name}** event has ended. Check \`/flagsadmin event history\` to start it again whenever you want.`);
   }
 }
 
@@ -1276,7 +1391,7 @@ setInterval(() => {
     guildContext.run({ guildId: guild.id }, async () => {
       try {
         const active = data.flagActiveEvent;
-        if (active && active.until !== null && active.until <= Date.now()) endActiveEvent(guild, 'expired');
+        if (active && active.until !== null && active.until <= Date.now()) endActiveEvent('expired');
         const luck = data.flagLuck;
         if (luck && luck.until !== null && luck.until <= Date.now()) {
           data.flagLuck = null;
@@ -1380,13 +1495,15 @@ const ACHIEVEMENTS = [
   { id: 'generous', name: 'Generous', emoji: '🎁', desc: 'Give away a flag for free.', check: (s) => s.given >= 1 },
 ];
 
-// Computes achievement-relevant stats straight from a per-guild store
-// object (never the ALS data.* accessors — this gets called both from
-// one-shot interaction handlers AND from the /trade lock-in collector,
-// which runs outside guildContext.run(), so it must only ever touch a
-// store that's already been resolved explicitly by the caller).
-function computeFlagStats(store, userId) {
-  const list = store.flagCollections[userId] || [];
+// Computes achievement-relevant stats straight from explicit store objects
+// (never the ALS data.* accessors — this gets called both from one-shot
+// interaction handlers AND from the /trade lock-in collector, which runs
+// outside guildContext.run(), so it must only ever touch stores that have
+// already been resolved explicitly by the caller). Collections and given-
+// count are global (follow the person everywhere); trade history stays
+// per-guild (trades happen in one server's context), hence two stores.
+function computeFlagStats(guildStore, globalStore, userId) {
+  const list = globalStore.flagCollections[userId] || [];
   const counts = {};
   for (const inst of list) counts[inst.name] = (counts[inst.name] || 0) + 1;
   return {
@@ -1394,16 +1511,16 @@ function computeFlagStats(store, userId) {
     unique: Object.keys(counts).length,
     shiny: list.filter((i) => i.special).length,
     historical: list.filter((i) => String(i.code).startsWith('hist:')).length,
-    trades: (store.flagTradeHistory[userId] || []).length,
+    trades: (guildStore.flagTradeHistory[userId] || []).length,
     maxDupe: Object.values(counts).reduce((m, c) => Math.max(m, c), 0),
-    given: (store.flagGivenCount && store.flagGivenCount[userId]) || 0,
+    given: (globalStore.flagGivenCount && globalStore.flagGivenCount[userId]) || 0,
   };
 }
 // Returns the achievements newly unlocked this call (and persists them into
-// the store). Caller decides whether/how to announce them.
-function checkAchievementsForStore(store, userId) {
-  const stats = computeFlagStats(store, userId);
-  const unlocked = (store.flagAchievements[userId] ??= []);
+// the global store). Caller decides whether/how to announce them.
+function checkAchievementsForStore(guildStore, globalStore, userId) {
+  const stats = computeFlagStats(guildStore, globalStore, userId);
+  const unlocked = (globalStore.flagAchievements[userId] ??= []);
   const newly = [];
   for (const ach of ACHIEVEMENTS) {
     if (!unlocked.includes(ach.id) && ach.check(stats)) { unlocked.push(ach.id); newly.push(ach); }
@@ -1412,10 +1529,11 @@ function checkAchievementsForStore(store, userId) {
 }
 // Convenience wrapper for one-shot interaction/message handlers that are
 // still inside guildContext.run() — resolves the current guild's store via
-// the same ALS context the data.* accessors use.
+// the same ALS context the data.* accessors use. data.global is a single
+// shared object regardless of guild, so it needs no ALS resolution at all.
 function checkAchievements(userId) {
   const store = (data.guilds[currentGuildId()] ??= newGuildStore());
-  return checkAchievementsForStore(store, userId);
+  return checkAchievementsForStore(store, data.global, userId);
 }
 function achievementUnlockEmbed(user, newly) {
   return new EmbedBuilder().setTitle('🏆 Achievement Unlocked!').setColor(0xf1c40f)
@@ -1684,6 +1802,7 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
         const list = data.flagCollections[interaction.user.id] || [];
         const idx = list.findIndex((i) => i.id === flagId);
         if (idx === -1) { await interaction.reply({ content: "Couldn't find that flag in your collection.", ephemeral: true }); return; }
+        if (lockedInstanceIds.has(flagId)) { await interaction.reply({ content: "That flag is currently offered in a trade — cancel the trade first.", ephemeral: true }); return; }
         const [inst] = list.splice(idx, 1);
         (data.flagCollections[target.id] ??= []).push(inst);
         data.flagGivenCount[interaction.user.id] = (data.flagGivenCount[interaction.user.id] || 0) + 1;
@@ -1847,6 +1966,7 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
               if (!s) { await btn.reply({ content: 'This trade has ended.', ephemeral: true }).catch(() => {}); return; }
               if (btn.user.id !== s.userA && btn.user.id !== s.userB) { await btn.reply({ content: "This isn't your trade.", ephemeral: true }).catch(() => {}); return; }
               if (btn.customId === 'ja_trade_cancel') {
+                unlockSessionItems(s);
                 activeTrades.delete(key);
                 await btn.update({ embeds: [tradeEmbed(s).setFooter({ text: `Cancelled by ${btn.user.username}` })], components: [] }).catch(() => {});
                 collector.stop();
@@ -1855,25 +1975,33 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
               if (btn.customId === 'ja_trade_lock') {
                 if (btn.user.id === s.userA) s.lockedA = true; else s.lockedB = true;
                 if (s.lockedA && s.lockedB) {
-                  // Finalize directly against the raw per-guild store — this
+                  // Finalize directly against the raw stores — this
                   // collector callback runs outside handleInteraction's
                   // guildContext.run() wrapper (discord.js's own internal
                   // 'interactionCreate' listener invokes it fresh, not as a
                   // continuation of the original /trade start call), so the
                   // ALS-backed data.* accessors would resolve against
-                  // '__global__' here instead of this guild.
+                  // '__global__' here instead of this guild. Collections
+                  // are global now, so they need no guild resolution at
+                  // all — only trade history (still per-guild) does.
                   const store = (data.guilds[s.guildId] ??= newGuildStore());
-                  const listA = (store.flagCollections[s.userA] ??= []);
-                  const listB = (store.flagCollections[s.userB] ??= []);
+                  const listA = (data.global.flagCollections[s.userA] ??= []);
+                  const listB = (data.global.flagCollections[s.userB] ??= []);
                   for (const inst of s.itemsA) { const i = listA.findIndex((x) => x.id === inst.id); if (i !== -1) listA.splice(i, 1); }
                   for (const inst of s.itemsB) { const i = listB.findIndex((x) => x.id === inst.id); if (i !== -1) listB.splice(i, 1); }
+                  // Mark both sides as having changed hands via trade — same idea
+                  // as real Ballsdex's trade_player field — so /collector info's
+                  // "self-caught" count stays accurate after a trade.
+                  for (const inst of s.itemsA) inst.fromTrade = true;
+                  for (const inst of s.itemsB) inst.fromTrade = true;
                   listA.push(...s.itemsB);
                   listB.push(...s.itemsA);
                   recordTradeHistory(s.guildId, s.userA, s.userB, s.itemsA.map((i) => i.name), s.itemsB.map((i) => i.name));
                   recordTradeHistory(s.guildId, s.userB, s.userA, s.itemsB.map((i) => i.name), s.itemsA.map((i) => i.name));
-                  const newlyA = checkAchievementsForStore(store, s.userA);
-                  const newlyB = checkAchievementsForStore(store, s.userB);
+                  const newlyA = checkAchievementsForStore(store, data.global, s.userA);
+                  const newlyB = checkAchievementsForStore(store, data.global, s.userB);
                   saveData(data);
+                  unlockSessionItems(s);
                   activeTrades.delete(key);
                   await btn.update({ embeds: [tradeEmbed(s).setFooter({ text: '✅ Trade complete!' })], components: [] }).catch(() => {});
                   if (newlyA.length) await btn.followUp({ content: `<@${s.userA}>`, embeds: [achievementUnlockEmbed({ username: btn.guild.members.cache.get(s.userA)?.user?.username || 'Trader' }, newlyA)], allowedMentions: { users: [s.userA] } }).catch(() => {});
@@ -1886,7 +2014,7 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
             } catch (err) { console.error('Trade collector error:', err); }
           })();
         });
-        collector.on('end', () => { if (activeTrades.get(key) === session) activeTrades.delete(key); });
+        collector.on('end', () => { if (activeTrades.get(key) === session) { unlockSessionItems(session); activeTrades.delete(key); } });
         return;
       }
 
@@ -1894,6 +2022,8 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
 
       if (sub === 'cancel') {
         if (!key) { await interaction.reply({ content: "You're not in a trade.", ephemeral: true }); return; }
+        const session = activeTrades.get(key);
+        if (session) unlockSessionItems(session);
         activeTrades.delete(key);
         await interaction.reply({ content: '❌ Trade cancelled.' });
         return;
@@ -1911,11 +2041,14 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
           const inst = list.find((i) => i.id === flagId);
           if (!inst) { await interaction.reply({ content: "Couldn't find that flag in your collection.", ephemeral: true }); return; }
           if (items.some((i) => i.id === flagId)) { await interaction.reply({ content: "That flag's already in the trade.", ephemeral: true }); return; }
+          if (lockedInstanceIds.has(flagId)) { await interaction.reply({ content: "That flag is already locked in another trade — cancel that one first if you want to offer it here instead.", ephemeral: true }); return; }
           items.push(inst);
+          lockedInstanceIds.add(flagId);
         } else {
           const idx = items.findIndex((i) => i.id === flagId);
           if (idx === -1) { await interaction.reply({ content: "That flag isn't in the trade.", ephemeral: true }); return; }
           items.splice(idx, 1);
+          lockedInstanceIds.delete(flagId);
         }
         session.lockedA = false; session.lockedB = false; // changing the offer un-locks both sides
         await updateTradeMessage(session);
@@ -2066,13 +2199,25 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
       }
 
       if (!group && sub === 'info') {
+        // Modeled on real Ballsdex's `/player info` — completion %,
+        // owned/self-caught/special breakdown, trade stats alongside the
+        // existing privacy/friends/blocked fields.
         const list = data.flagCollections[interaction.user.id] || [];
         const unique = new Set(list.map((i) => i.name)).size;
         const friends = data.flagFriends[interaction.user.id] || [];
         const blocked = data.flagBlocked[interaction.user.id] || [];
+        const totalCatchable = COUNTRIES.length;
+        const pct = totalCatchable ? Math.round((unique / totalCatchable) * 100) : 0;
+        const selfCaught = list.filter((i) => !i.fromTrade).length;
+        const trades = data.flagTradeHistory[interaction.user.id] || [];
+        const tradePartners = new Set(trades.map((t) => t.withUserId)).size;
         const embed = new EmbedBuilder().setTitle(`👤 ${interaction.user.username}'s FlagsDex profile`).setColor(0x3498db).addFields(
+          { name: 'Completion', value: `${unique} / ${totalCatchable} (${pct}%)`, inline: true },
           { name: 'Flags caught', value: `${list.length} (${unique} unique)`, inline: true },
           { name: 'Shiny', value: `${list.filter((i) => i.special).length}`, inline: true },
+          { name: 'Self-caught', value: `${selfCaught}`, inline: true },
+          { name: 'Trades completed', value: `${trades.length} (this server)`, inline: true },
+          { name: 'Trade partners', value: `${tradePartners} (this server)`, inline: true },
           { name: 'Visibility', value: data.flagPrivate[interaction.user.id] ? '🔒 Private' : '🌐 Public', inline: true },
           { name: 'Friends', value: `${friends.length}`, inline: true },
           { name: 'Blocked', value: `${blocked.length}`, inline: true },
@@ -2223,7 +2368,7 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
         if (sub === 'stop') {
           if (!data.flagActiveEvent) { await interaction.reply({ content: 'No event is active here.', ephemeral: true }); return; }
           const was = data.flagActiveEvent.name;
-          endActiveEvent(interaction.guild, 'manual');
+          endActiveEvent('manual');
           await interaction.reply({ content: `🛑 Stopped the **${was}** event. It's saved in \`/flagsadmin event history\` — start it again anytime with \`/flagsadmin event start\`.` });
           return;
         }
