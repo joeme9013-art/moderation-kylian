@@ -300,7 +300,77 @@ if (UPSTASH_URL && !/^https?:\/\//i.test(UPSTASH_URL)) UPSTASH_URL = 'https://' 
 const UPSTASH_TOKEN = cleanEnv(process.env.UPSTASH_REDIS_REST_TOKEN);
 const REMOTE_KEY = 'football-bot-data';
 
+// ------------------------------------------------------------
+// Optional cloud backup #2 (Supabase Postgres free tier). Works exactly
+// like the Upstash backup above — the whole `data` object is stored as
+// one JSONB blob in a single row, not a real relational schema, since the
+// rest of this file is already built entirely around one big JSON object
+// (GUILD_KEYS/GLOBAL_KEYS/loadData/saveData). This is the simplest way to
+// get a real, durable, 24/7 database under the bot without rewriting its
+// whole data model. Set SUPABASE_DB_URL (the "Connection string" from
+// Supabase → Project Settings → Database — use the "Transaction pooler"
+// one) on Render to turn this on. If BOTH Upstash and Supabase are set,
+// Supabase is treated as the primary source on boot and both get written
+// to on every save, so either one alone is enough to recover from.
+// ------------------------------------------------------------
+const SUPABASE_DB_URL = cleanEnv(process.env.SUPABASE_DB_URL);
+let pgPool = null;
+if (SUPABASE_DB_URL) {
+  try {
+    const { Pool } = require('pg');
+    pgPool = new Pool({ connectionString: SUPABASE_DB_URL, ssl: { rejectUnauthorized: false }, max: 3 });
+    pgPool.on('error', (err) => console.error('Supabase pool error (ignored, will retry next save):', err.message));
+  } catch (err) {
+    console.error("SUPABASE_DB_URL is set but the 'pg' package isn't installed — run `npm install pg` (or add it to package.json) and redeploy. Falling back to Upstash/local file for now.");
+    pgPool = null;
+  }
+}
+async function ensureSupabaseTable() {
+  if (!pgPool) return;
+  await pgPool.query('CREATE TABLE IF NOT EXISTS bot_data (id INT PRIMARY KEY, data JSONB NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT now())');
+}
+async function pullFromSupabase() {
+  if (!pgPool) return false;
+  try {
+    await ensureSupabaseTable();
+    const { rows } = await pgPool.query('SELECT data FROM bot_data WHERE id = 1');
+    if (rows.length) {
+      fs.writeFileSync(DATA_FILE, JSON.stringify(rows[0].data));
+      console.log('Restored saved data from Supabase.');
+      return true;
+    }
+    console.log('No saved data in Supabase yet — starting fresh (or restoring from Upstash below).');
+    return false;
+  } catch (err) {
+    console.error(`CLOUD LOAD FAILED: Supabase query failed (${err.message}) — check SUPABASE_DB_URL on Render. Falling back to Upstash/local file.`);
+    return false;
+  }
+}
+let pgDirty = false, pgTimer = null, pgLatest = null, pgLoggedOk = false;
+async function pushToSupabaseNow() {
+  if (!pgPool || !pgDirty || !pgLatest) return;
+  pgDirty = false;
+  try {
+    await ensureSupabaseTable();
+    await pgPool.query(
+      'INSERT INTO bot_data (id, data, updated_at) VALUES (1, $1, now()) ON CONFLICT (id) DO UPDATE SET data = $1, updated_at = now()',
+      [JSON.stringify(pgLatest)],
+    );
+    if (!pgLoggedOk) { pgLoggedOk = true; console.log('Cloud save OK — wrote data to Supabase.'); }
+  } catch (err) {
+    pgDirty = true;
+    console.error('CLOUD SAVE FAILED: could not save data to Supabase:', err.message);
+  }
+}
+function pushToSupabase(dataObj) {
+  if (!pgPool) return;
+  pgLatest = dataObj; pgDirty = true;
+  if (!pgTimer) pgTimer = setTimeout(() => { pgTimer = null; pushToSupabaseNow(); }, 5000);
+}
+
 async function pullRemoteData() {
+  const gotFromSupabase = await pullFromSupabase();
+  if (gotFromSupabase) return;
   if (!UPSTASH_URL || !UPSTASH_TOKEN) return;
   try {
     const res = await fetch(`${UPSTASH_URL}/get/${REMOTE_KEY}`, {
@@ -311,7 +381,7 @@ async function pullRemoteData() {
       console.error(`CLOUD LOAD FAILED: Upstash replied ${res.status} ${json?.error || ''} — check UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN on Render.`);
     } else if (json && json.result) {
       fs.writeFileSync(DATA_FILE, json.result);
-      console.log('Restored saved data from cloud storage.');
+      console.log('Restored saved data from Upstash.');
     } else {
       console.log('No saved data in cloud storage yet — starting fresh.');
     }
@@ -358,16 +428,22 @@ function pushRemoteData(dataObj) {
 for (const sig of ['SIGTERM', 'SIGINT']) {
   process.on(sig, async () => {
     console.log(`${sig} received — saving data before shutdown...`);
-    try { if (remoteLatest) { remoteDirty = true; await Promise.race([pushRemoteNow(), new Promise((r) => setTimeout(r, 6000))]); } } catch {}
+    try {
+      if (pgLatest) { pgDirty = true; await Promise.race([pushToSupabaseNow(), new Promise((r) => setTimeout(r, 6000))]); }
+      if (remoteLatest) { remoteDirty = true; await Promise.race([pushRemoteNow(), new Promise((r) => setTimeout(r, 6000))]); }
+    } catch {}
     process.exit(0);
   });
 }
-console.log(UPSTASH_URL && UPSTASH_TOKEN
-  ? 'Cloud save: ON (Upstash) — data survives Render redeploys.'
-  : 'Cloud save: OFF — set UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN or data is lost on every redeploy/restart!');
+console.log(pgPool
+  ? 'Cloud save: ON (Supabase) — data survives Render redeploys.'
+  : (UPSTASH_URL && UPSTASH_TOKEN
+    ? 'Cloud save: ON (Upstash) — data survives Render redeploys.'
+    : 'Cloud save: OFF — set SUPABASE_DB_URL (or UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN) or data is lost on every redeploy/restart!'));
 
 function saveData(data) {
   fs.writeFileSync(DATA_FILE, JSON.stringify(data, null, 2));
+  pushToSupabase(data);
   pushRemoteData(data);
 }
 let data = loadData();
