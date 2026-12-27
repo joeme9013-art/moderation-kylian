@@ -6,6 +6,8 @@ const {
   ModalBuilder, TextInputBuilder, TextInputStyle, ChannelType,
 } = require('discord.js');
 const fs = require('fs');
+const path = require('path');
+const os = require('os');
 
 // GuildMessages + MessageContent are needed for FlagsDex: catching a
 // spawned flag works by typing its name in the spawn channel, same as
@@ -147,11 +149,11 @@ const GUILD_KEYS = ['flagConfig', 'flagBlacklist', 'flagTradeHistory', 'flagRari
 // catches, and an event run anywhere is visible everywhere. See
 // migrateGuildScopedToGlobal() in loadData() for the one-time upgrade from
 // older saves that had these nested per-guild.
-const GLOBAL_KEYS = ['flagCollections', 'flagFriends', 'flagBlocked', 'flagPrivate', 'flagAchievements', 'flagGivenCount', 'flagEvents', 'flagActiveEvent', 'flagEventHistory', 'flagCatchSeq'];
+const GLOBAL_KEYS = ['flagCollections', 'flagFriends', 'flagBlocked', 'flagPrivate', 'flagAchievements', 'flagGivenCount', 'flagEvents', 'flagActiveEvent', 'flagEventHistory', 'flagCatchSeq', 'flagDisabled', 'flagNoTrade'];
 function newGuildStore() {
   return {
     // FlagsDex (Ballsdex-style collect/catch/trade game, reskinned to country flags)
-    flagConfig: { channelId: null, enabled: false, minMinutes: 10, maxMinutes: 15, tips: true, lockdown: false },
+    flagConfig: { channelId: null, enabled: false, minMinutes: 10, maxMinutes: 15, tips: true, lockdown: false, cardColor: null }, // cardColor: '#rrggbb' or null — tints the collection card background for ordinary (non-special) catches, set via /flagsconfig cardcolor
     flagBlacklist: {}, // userId -> { reason, by, at }
     flagTradeHistory: {}, // userId -> [{ withUserId, gave: [code,...], got: [code,...], at }] (capped)
     flagRarity: {}, // countryCode -> spawn weight override (default 10)
@@ -172,6 +174,8 @@ function newGlobalStore() {
     flagActiveEvent: null, // { name, until, startedAt } or null — `until: null` means indefinite (runs until manually stopped); running everywhere at once, not just the server that started it
     flagEventHistory: [], // [{ name, startedAt, endedAt }] — past runs of an event, most recent first (capped), so a finished event is easy to find and start again
     flagCatchSeq: 0, // running counter for each caught flag's serial/"dex" number — same idea as real Ballsdex's `ball.pk` catch-order id, shown as `#<hex>` on every catch
+    flagDisabled: {}, // countryCode -> true — same idea as real Ballsdex's Ball.enabled=false: stops it spawning and drops it from completion totals, bot-wide
+    flagNoTrade: {}, // countryCode -> true — same idea as real Ballsdex's Ball.tradeable=false: still catchable, but can't be traded, bot-wide
   };
 }
 function currentGuildId() { return guildContext.getStore()?.guildId || '__global__'; }
@@ -526,12 +530,36 @@ const COUNTRIES = [
 ];
 
 let canvasLib = null;
+const CARD_FONT = 'FlagsDexCardFont';
+let cardFontReady = false;
 try {
   canvasLib = require('@napi-rs/canvas');
-  for (const f of ['/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf', '/usr/share/fonts/dejavu/DejaVuSans.ttf', '/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf', '/usr/share/fonts/TTF/DejaVuSans.ttf']) {
-    try { if (fs.existsSync(f)) { canvasLib.GlobalFonts.registerFromPath(f, 'BracketFont'); break; } } catch {}
+  for (const f of ['/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf', '/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf', '/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf', '/usr/share/fonts/TTF/DejaVuSans-Bold.ttf', '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf']) {
+    try { if (fs.existsSync(f)) { canvasLib.GlobalFonts.registerFromPath(f, CARD_FONT); cardFontReady = true; break; } } catch {}
   }
 } catch { canvasLib = null; }
+// @napi-rs/canvas ships with no font of its own — if the container it's
+// running in (Render's free tier, for example) has no system fonts
+// installed, text drawn on the FlagsDex collection card (see
+// renderFlagCard) would silently come out blank. As a one-time fallback,
+// download a free, open-licensed font and register it under the same
+// family name so the card renderer never has to care which source won.
+async function ensureCardFont() {
+  if (!canvasLib || cardFontReady) return;
+  try {
+    const fontPath = path.join(os.tmpdir(), 'flagsdex-card-font.ttf');
+    if (!fs.existsSync(fontPath)) {
+      const res = await fetch('https://raw.githubusercontent.com/google/fonts/main/ofl/baloo2/Baloo2%5Bwght%5D.ttf');
+      if (!res.ok) throw new Error(`download failed: ${res.status}`);
+      fs.writeFileSync(fontPath, Buffer.from(await res.arrayBuffer()));
+    }
+    canvasLib.GlobalFonts.registerFromPath(fontPath, CARD_FONT);
+    cardFontReady = true;
+    console.log('FlagsDex card font ready (downloaded fallback).');
+  } catch (err) {
+    console.error('Could not set up a font for FlagsDex cards — card text may render blank:', err.message || err);
+  }
+}
 
 const slashCommands = [
   new SlashCommandBuilder().setName('help').setDescription('List all commands.'),
@@ -687,7 +715,17 @@ const slashCommands = [
         .addUserOption((o) => o.setName('user').setDescription('Who to make a bot admin').setRequired(true)))
       .addSubcommand((s) => s.setName('remove').setDescription('Revoke someone\'s bot-admin access.')
         .addUserOption((o) => o.setName('user').setDescription('Who to remove').setRequired(true)))
-      .addSubcommand((s) => s.setName('list').setDescription('List current bot admins.'))),
+      .addSubcommand((s) => s.setName('list').setDescription('List current bot admins.')))
+    .addSubcommandGroup((g) => g.setName('catalog').setDescription('Bot-wide: disable a country from spawning, or block it from trading.')
+      .addSubcommand((s) => s.setName('disable').setDescription('Stop a country from spawning and drop it from completion totals, everywhere.')
+        .addStringOption((o) => o.setName('country').setDescription('Which country').setRequired(true).setAutocomplete(true)))
+      .addSubcommand((s) => s.setName('enable').setDescription('Re-enable a disabled country.')
+        .addStringOption((o) => o.setName('country').setDescription('Which country').setRequired(true).setAutocomplete(true)))
+      .addSubcommand((s) => s.setName('block-trade').setDescription('Stop a country from being traded, everywhere (still catchable).')
+        .addStringOption((o) => o.setName('country').setDescription('Which country').setRequired(true).setAutocomplete(true)))
+      .addSubcommand((s) => s.setName('allow-trade').setDescription('Allow a previously trade-blocked country to be traded again.')
+        .addStringOption((o) => o.setName('country').setDescription('Which country').setRequired(true).setAutocomplete(true)))
+      .addSubcommand((s) => s.setName('list').setDescription('List every disabled or trade-blocked country.'))),
 
   new SlashCommandBuilder().setName('flagsdex').setDescription('About FlagsDex, and achievements you can unlock.')
     .addSubcommand((s) => s.setName('about').setDescription('How FlagsDex works and what you can do.'))
@@ -921,24 +959,24 @@ function hashString(str) {
 // tier, Mythic, above even Ultra Rare — the "other higher tier" above the
 // normal ladder.
 const RARITY_TIERS = [
-  { name: 'Ultra Rare', emoji: '🟣', minWeight: 1, maxWeight: 2, value: 150, pct: 2, hp: [3000, 5000], atk: [3500, 5000] },
-  { name: 'Legendary', emoji: '🟠', minWeight: 3, maxWeight: 5, value: 80, pct: 4, hp: [2000, 3000], atk: [2500, 3500] },
-  { name: 'Super Rare', emoji: '🔴', minWeight: 6, maxWeight: 10, value: 40, pct: 7, hp: [1300, 2000], atk: [1700, 2500] },
-  { name: 'Rare', emoji: '🔵', minWeight: 11, maxWeight: 18, value: 18, pct: 12, hp: [800, 1300], atk: [1000, 1700] },
-  { name: 'Uncommon', emoji: '🟢', minWeight: 19, maxWeight: 30, value: 7, pct: 25, hp: [400, 800], atk: [500, 1000] },
-  { name: 'Common', emoji: '⚪', minWeight: 31, maxWeight: Infinity, value: 2, pct: 50, hp: [150, 400], atk: [150, 500] },
+  { name: 'Ultra Rare', emoji: '🟣', minWeight: 1, maxWeight: 2, value: 150, pct: 2, hp: [3000, 5000], atk: [3500, 5000], cardBg: ['#2d0a4e', '#6a1b9a'] },
+  { name: 'Legendary', emoji: '🟠', minWeight: 3, maxWeight: 5, value: 80, pct: 4, hp: [2000, 3000], atk: [2500, 3500], cardBg: ['#5a2c00', '#e67e22'] },
+  { name: 'Super Rare', emoji: '🔴', minWeight: 6, maxWeight: 10, value: 40, pct: 7, hp: [1300, 2000], atk: [1700, 2500], cardBg: ['#4a0a0a', '#c0392b'] },
+  { name: 'Rare', emoji: '🔵', minWeight: 11, maxWeight: 18, value: 18, pct: 12, hp: [800, 1300], atk: [1000, 1700], cardBg: ['#0a1f4a', '#2980b9'] },
+  { name: 'Uncommon', emoji: '🟢', minWeight: 19, maxWeight: 30, value: 7, pct: 25, hp: [400, 800], atk: [500, 1000], cardBg: ['#0a3a1f', '#27ae60'] },
+  { name: 'Common', emoji: '⚪', minWeight: 31, maxWeight: Infinity, value: 2, pct: 50, hp: [150, 400], atk: [150, 500], cardBg: ['#3a3a3a', '#7f8c8d'] },
 ];
-const HISTORICAL_TIER = { name: 'Mythic', emoji: '🏺', minWeight: 0, maxWeight: 0, value: 220, hp: [4000, 6000], atk: [4000, 6000] };
+const HISTORICAL_TIER = { name: 'Mythic', emoji: '🏺', minWeight: 0, maxWeight: 0, value: 220, hp: [4000, 6000], atk: [4000, 6000], cardBg: ['#4a3215', '#a9794a'] };
 // Prismatic sits above even Mythic — the 3 flags in PRISMATIC_FLAGS above.
 // Unlike historical flags, these CAN spawn naturally (see
 // PRISMATIC_SPAWN_CHANCE in pickRandomCountry below), just unbelievably
 // rarely, so finding one in the wild is a genuine, bragworthy event.
-const PRISMATIC_TIER = { name: 'Prismatic', emoji: '🌈', minWeight: -1, maxWeight: -1, value: 4500, hp: [4000, 6000], atk: [6000, 9000] };
+const PRISMATIC_TIER = { name: 'Prismatic', emoji: '🌈', minWeight: -1, maxWeight: -1, value: 4500, hp: [4000, 6000], atk: [6000, 9000], cardBg: 'rainbow' };
 const PRISMATIC_SPAWN_CHANCE = 0.0001; // 0.01% per natural spawn roll
 // Admin tier — sits above even Prismatic. Never spawns naturally (admin-only
 // force-spawn/give, like Mythic), and only an admin is allowed to catch it —
 // enforced in finalizeCatch, not just a display tier.
-const ADMIN_TIER = { name: 'Admin', emoji: '🛡️', minWeight: -2, maxWeight: -2, value: 99999, hp: [99999, 99999], atk: [99999, 99999] };
+const ADMIN_TIER = { name: 'Admin', emoji: '🛡️', minWeight: -2, maxWeight: -2, value: 99999, hp: [99999, 99999], atk: [99999, 99999], cardBg: ['#1a0000', '#7a0000'] };
 
 // Out of the box (before any admin touches `/flagsadmin rarity`), weight
 // isn't flat — it's a deterministic pyramid distribution driven by each
@@ -1233,7 +1271,7 @@ function pickRandomCountry() {
   if (isEventLive(active)) {
     const tmpl = data.flagEvents[active.name];
     if (tmpl && Math.random() * 100 < (tmpl.chance ?? 15)) {
-      const pool = tmpl.names.length ? tmpl.names.map((n) => findAnyFlagByName(n)).filter(Boolean) : COUNTRIES;
+      const pool = (tmpl.names.length ? tmpl.names.map((n) => findAnyFlagByName(n)).filter(Boolean) : COUNTRIES).filter((c) => !data.flagDisabled?.[c.code]);
       if (pool.length) {
         const picked = pool[Math.floor(Math.random() * pool.length)];
         return { ...picked, fromEvent: active.name }; // shallow copy — never mutate the shared COUNTRIES/HISTORICAL_FLAGS entry
@@ -1246,7 +1284,13 @@ function pickRandomCountry() {
   // multiplier goes. At luck 1 (no boost) this is a no-op — w^1 = w.
   const luck = currentLuckMultiplier();
   let total = 0;
-  const entries = COUNTRIES.map((c) => { const w = Math.pow(countryWeight(c.code), 1 / luck); total += w; return { c, w }; });
+  // Disabled countries (`/flagsadmin catalog disable`) are dropped from the
+  // natural spawn pool entirely — same idea as real Ballsdex's
+  // Ball.enabled=false — same as Object.values(data.flagDisabled) being
+  // truthy for a code.
+  const spawnable = COUNTRIES.filter((c) => !data.flagDisabled?.[c.code]);
+  const pool = spawnable.length ? spawnable : COUNTRIES; // never spawn nothing just because every country got disabled
+  const entries = pool.map((c) => { const w = Math.pow(countryWeight(c.code), 1 / luck); total += w; return { c, w }; });
   let r = Math.random() * total;
   for (const e of entries) { r -= e.w; if (r <= 0) return e.c; }
   return entries[entries.length - 1].c;
@@ -1273,15 +1317,174 @@ async function renderPixelatedFlag(code) {
   } catch (err) { console.error('Flag pixelation failed:', err.message || err); return null; }
 }
 
-// Catch/Hint buttons on every spawn — these are the reliable way to catch a
-// flag: button clicks never need the privileged Message Content intent, so
-// they still work even if that intent isn't (or can't be) turned on in the
-// Developer Portal. Typing the name in chat still works too, as a second
-// path, whenever Message Content is enabled.
+// ------------------------------------------------------------
+// FlagsDex collection cards — a direct port of real Ballsdex's rendered
+// card image (ballsdex/core/image_generator/renderer_default.py): the
+// flag artwork framed near the top, the country name as a title, the
+// ability name/description, and HP/Attack stats at the bottom. Real
+// Ballsdex picks the card's background from the country's "regime", or a
+// dedicated background for a special catch — here that becomes: rainbow
+// for Prismatic, a gold shimmer for shiny, a themed gradient for event/
+// Easter egg catches, sepia for historical, dark red for the Admin Ball,
+// and otherwise the catch's rarity tier color (optionally re-tinted by
+// an admin's own `/flagsconfig cardcolor`).
+function clampByte(n) { return Math.max(0, Math.min(255, Math.round(n))); }
+function shadeHex(hex, factor) {
+  const m = /^#?([0-9a-f]{6})$/i.exec(hex || '');
+  if (!m) return hex;
+  const n = parseInt(m[1], 16);
+  const r = clampByte(((n >> 16) & 255) * factor);
+  const g = clampByte(((n >> 8) & 255) * factor);
+  const b = clampByte((n & 255) * factor);
+  return `#${((r << 16) | (g << 8) | b).toString(16).padStart(6, '0')}`;
+}
+function cardBackgroundFor(inst, guildId) {
+  if (typeof inst.code === 'string' && inst.code.startsWith('admin:')) return ADMIN_TIER.cardBg;
+  if (typeof inst.code === 'string' && inst.code.startsWith('prism:')) return 'rainbow';
+  if (inst.easterEgg) return ['#2d004d', '#ff6f00'];
+  if (inst.special) return ['#5a4600', '#ffd700'];
+  if (inst.fromEvent) {
+    // A consistent-but-varied hue per event name, so different saved
+    // events don't all look identical, while the same event always
+    // renders the same way.
+    const hue = hashString(`${inst.fromEvent}:cardhue`) % 360;
+    return [`hsl(${hue}, 70%, 16%)`, `hsl(${hue}, 70%, 46%)`];
+  }
+  if (typeof inst.code === 'string' && inst.code.startsWith('hist:')) return HISTORICAL_TIER.cardBg;
+  const tier = rarityTierFor(inst.code);
+  const custom = guildId ? guildContext.run({ guildId }, () => data.flagConfig?.cardColor) : null;
+  if (custom) return [shadeHex(custom, 0.35), shadeHex(custom, 1)];
+  return tier.cardBg || ['#2c3e50', '#4a6b8a'];
+}
+function paintCardBackground(ctx, w, h, bg) {
+  if (bg === 'rainbow') {
+    // No conic-gradient dependency — a diagonal linear gradient with a
+    // full hue sweep reads as "rainbow" just as well for a static image.
+    const grad = ctx.createLinearGradient(0, 0, w, h);
+    for (let i = 0; i <= 6; i++) grad.addColorStop(i / 6, `hsl(${i * 60}, 85%, 55%)`);
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, w, h);
+    return;
+  }
+  const [c1, c2] = Array.isArray(bg) ? bg : ['#2c3e50', '#4a6b8a'];
+  const grad = ctx.createLinearGradient(0, 0, w, h);
+  grad.addColorStop(0, c1);
+  grad.addColorStop(1, c2);
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, w, h);
+}
+function wrapCanvasText(ctx, text, maxWidth) {
+  const words = text.split(/\s+/);
+  const lines = [];
+  let line = '';
+  for (const word of words) {
+    const test = line ? `${line} ${word}` : word;
+    if (ctx.measureText(test).width > maxWidth && line) { lines.push(line); line = word; }
+    else line = test;
+  }
+  if (line) lines.push(line);
+  return lines;
+}
+// Builds the full card. Returns null (callers fall back to the plain
+// embed) if canvas isn't installed or the flag artwork can't be fetched.
+async function renderFlagCard(inst, guildId) {
+  if (!canvasLib || !canvasLib.loadImage) return null;
+  await ensureCardFont();
+  const font = cardFontReady ? CARD_FONT : 'sans-serif';
+  try {
+    const W = 714, H = 1000;
+    const canvas = canvasLib.createCanvas(W, H);
+    const ctx = canvas.getContext('2d');
+    paintCardBackground(ctx, W, H, cardBackgroundFor(inst, guildId));
+
+    // Artwork frame — roughly where Ballsdex's own COLLECTION_CARD_CORNERS
+    // sits, scaled down to this card's smaller canvas.
+    const frame = { x: 40, y: 130, w: W - 80, h: 380 };
+    ctx.fillStyle = 'rgba(0,0,0,0.35)';
+    ctx.fillRect(frame.x - 6, frame.y - 6, frame.w + 12, frame.h + 12);
+    try {
+      const art = await canvasLib.loadImage(flagImageUrl(inst.code));
+      const scale = Math.min(frame.w / art.width, frame.h / art.height);
+      const dw = art.width * scale, dh = art.height * scale;
+      ctx.drawImage(art, frame.x + (frame.w - dw) / 2, frame.y + (frame.h - dh) / 2, dw, dh);
+    } catch {}
+    ctx.strokeStyle = 'rgba(255,255,255,0.8)';
+    ctx.lineWidth = 4;
+    ctx.strokeRect(frame.x - 6, frame.y - 6, frame.w + 12, frame.h + 12);
+
+    // Title
+    ctx.textBaseline = 'top';
+    ctx.font = `bold 52px ${font}`;
+    ctx.lineWidth = 6;
+    ctx.strokeStyle = 'rgba(0,0,0,0.9)';
+    ctx.fillStyle = '#ffffff';
+    const titleLines = wrapCanvasText(ctx, inst.name, W - 60);
+    titleLines.slice(0, 2).forEach((line, i) => {
+      ctx.strokeText(line, 30, 20 + i * 58);
+      ctx.fillText(line, 30, 20 + i * 58);
+    });
+
+    // Catch tag (serial + stat bonus), top-right
+    ctx.font = `28px ${font}`;
+    ctx.textAlign = 'right';
+    ctx.fillStyle = 'rgba(255,255,255,0.9)';
+    ctx.strokeText(`#${(inst.serial || 0).toString(16).toUpperCase()}`, W - 30, 25);
+    ctx.fillText(`#${(inst.serial || 0).toString(16).toUpperCase()}`, W - 30, 25);
+    ctx.textAlign = 'left';
+
+    // Ability
+    const ability = abilityForCode(inst.code);
+    ctx.font = `bold 34px ${font}`;
+    ctx.fillStyle = '#e6e6e6';
+    ctx.lineWidth = 3;
+    const abilityTitle = `${ability.emoji} Ability: ${ability.name}`;
+    ctx.strokeText(abilityTitle, 36, 540);
+    ctx.fillText(abilityTitle, 36, 540);
+    ctx.font = `24px ${font}`;
+    ctx.fillStyle = '#ffffff';
+    ctx.lineWidth = 2;
+    const descLines = wrapCanvasText(ctx, ability.desc, W - 72).slice(0, 3);
+    descLines.forEach((line, i) => {
+      ctx.strokeText(line, 36, 590 + i * 32);
+      ctx.fillText(line, 36, 590 + i * 32);
+    });
+
+    // HP / Attack
+    const stats = statsForInstance(inst);
+    ctx.font = `bold 56px ${font}`;
+    ctx.lineWidth = 3;
+    ctx.fillStyle = '#ed7365';
+    ctx.strokeText(`❤️ ${stats.hp}`, 36, H - 150);
+    ctx.fillText(`❤️ ${stats.hp}`, 36, H - 150);
+    ctx.textAlign = 'right';
+    ctx.fillStyle = '#fcc24c';
+    ctx.strokeText(`⚔️ ${stats.atk}`, W - 36, H - 150);
+    ctx.fillText(`⚔️ ${stats.atk}`, W - 36, H - 150);
+    ctx.textAlign = 'left';
+
+    // Footer — tier + badge, in place of Ballsdex's artist-credit line
+    const tier = rarityTierFor(inst.code);
+    const badge = inst.code.startsWith?.('admin:') ? 'ADMIN BALL' : inst.code.startsWith?.('prism:') ? 'PRISMATIC' : inst.easterEgg ? 'EASTER EGG' : inst.special ? 'SHINY' : inst.fromEvent ? `${inst.fromEvent.toUpperCase()} EVENT` : inst.code.startsWith?.('hist:') ? 'HISTORICAL' : tier.name.toUpperCase();
+    ctx.font = `20px ${font}`;
+    ctx.fillStyle = 'rgba(255,255,255,0.85)';
+    ctx.lineWidth = 2;
+    const footer = `${tier.emoji} ${badge} • FlagsDex`;
+    ctx.strokeText(footer, 36, H - 48);
+    ctx.fillText(footer, 36, H - 48);
+
+    return canvas.toBuffer('image/png');
+  } catch (err) { console.error('FlagsDex card render failed:', err.message || err); return null; }
+}
+
+// Single "Catch me!" button on every spawn, matching real Ballsdex exactly
+// (no separate Hint button in its current UI) — button clicks never need
+// the privileged Message Content intent, so this still works even if that
+// intent isn't (or can't be) turned on in the Developer Portal. Typing the
+// name in chat still works too, as a second path, whenever Message Content
+// is enabled.
 function flagSpawnButtonsRow() {
   return new ActionRowBuilder().addComponents(
-    new ButtonBuilder().setCustomId('flag_catch_btn').setLabel('Catch').setEmoji('🎣').setStyle(ButtonStyle.Success),
-    new ButtonBuilder().setCustomId('flag_hint_btn').setLabel('Hint').setEmoji('💡').setStyle(ButtonStyle.Secondary),
+    new ButtonBuilder().setCustomId('flag_catch_btn').setLabel('Catch me!').setStyle(ButtonStyle.Primary),
   );
 }
 function buildFlagHint(pending) {
@@ -1321,27 +1524,25 @@ function randomSpawnTitle(isEasterEgg) {
   return pool[Math.floor(Math.random() * pool.length)];
 }
 
+// Matches real Ballsdex's actual spawn layout: plain message text above a
+// plain (un-blurred) image — no colored embed box, no Hint button, no
+// pixelation. You either recognize the flag or you don't, same as the
+// real game; catching it is just as easy with the "Catch me!" button.
 async function spawnFlag(guild, channelId, forcedCountry, forcedSpecial, isEasterEgg) {
   const channel = guild.channels.cache.get(channelId);
   if (!channel?.isTextBased?.()) return;
   const country = forcedCountry || pickRandomCountry();
   const special = forcedSpecial ?? Math.random() < 0.02;
-  const tipLine = data.flagConfig.tips ? 'Type the **country name** here, or hit **Catch** below, to catch it!' : 'Type its name, or hit **Catch**, to catch it!';
+  const tipLine = data.flagConfig.tips ? 'Type the **country name** here, or hit **Catch me!** below, to catch it!' : 'Type its name, or hit **Catch me!**, to catch it!';
   let eventLine = '';
   if (country.fromEvent) {
     const tmpl = data.flagEvents[country.fromEvent];
     eventLine = `\n📅 Part of the **${country.fromEvent}** event — worth more!${tmpl?.flavor ? ` _${tmpl.flavor}_` : ''}`;
   }
   if (isEasterEgg) eventLine += '\n🥚 A secret **Easter egg** flag — worth double!';
-  const embed = new EmbedBuilder().setTitle(randomSpawnTitle(isEasterEgg)).setDescription(tipLine + eventLine).setColor(isEasterEgg ? 0xe67e22 : 0x2ecc71).setImage('attachment://flag.png');
-  let files = [];
-  const pixelated = await renderPixelatedFlag(country.code);
-  if (pixelated) {
-    files = [new AttachmentBuilder(pixelated, { name: 'flag.png' })];
-  } else {
-    embed.setImage(flagImageUrl(country.code)).setDescription(`${tipLine}\n_(install @napi-rs/canvas for a blurred guessing image)_${eventLine}`);
-  }
-  const msg = await channel.send({ embeds: [embed], files, components: [flagSpawnButtonsRow()] }).catch(() => null);
+  const imageUrl = flagImageUrl(country.code);
+  const content = `${randomSpawnTitle(isEasterEgg)}\n${tipLine}${eventLine}${imageUrl ? `\n${imageUrl}` : ''}`;
+  const msg = await channel.send({ content, components: [flagSpawnButtonsRow()], allowedMentions: { parse: [] } }).catch(() => null);
   if (!msg) return;
   getFlagRuntime(guild.id).pendingByMessage.set(msg.id, { code: country.code, name: country.name, special, fromEvent: country.fromEvent || null, easterEgg: !!isEasterEgg, messageId: msg.id, channelId, spawnedAt: Date.now() });
 }
@@ -1377,7 +1578,16 @@ async function finalizeCatch(guildId, user, pending, member) {
   lines.push(`${tier.emoji} **${tier.name}** — worth **${value}**.`);
   if (instance.fromEvent) lines.push(`📅 From the **${instance.fromEvent}** event!${tmpl?.flavor ? ` _${tmpl.flavor}_` : ''}`);
   if (instance.easterEgg) lines.push('🥚 A secret **Easter egg** catch — worth double!');
-  const embed = new EmbedBuilder().setTitle(`${pending.special ? '✨ ' : ''}${pending.easterEgg ? '🥚 ' : ''}${user.username} caught ${pending.name}!`)
+  const title = `${pending.special ? '✨ ' : ''}${pending.easterEgg ? '🥚 ' : ''}${user.username} caught ${pending.name}!`;
+  // Matches real Ballsdex: the catch confirmation IS the rendered
+  // collection card (renderFlagCard), sent as a plain attachment — not a
+  // colored embed. Falls back to the old embed-only look if canvas isn't
+  // installed or the card render fails for any reason.
+  const cardBuf = await renderFlagCard(instance, guildId);
+  if (cardBuf) {
+    return { content: `**${title}**\n${lines.join('\n')}`, files: [new AttachmentBuilder(cardBuf, { name: 'card.png' })], newlyUnlocked };
+  }
+  const embed = new EmbedBuilder().setTitle(title)
     .setThumbnail(flagImageUrl(pending.code)).setColor(pending.special ? 0xf1c40f : (pending.easterEgg ? 0xe67e22 : 0x3498db))
     .setDescription(lines.join('\n'));
   return { embed, newlyUnlocked };
@@ -1387,7 +1597,10 @@ async function catchFlag(message, pending) {
   const result = await finalizeCatch(message.guild.id, message.author, pending, message.member);
   if (!result) return;
   if (result.denied) { await message.reply({ content: '🛡️ Only admins can claim the Admin Ball.', allowedMentions: { repliedUser: false } }).catch(() => {}); return; }
-  await message.reply({ embeds: [result.embed], allowedMentions: { repliedUser: false } }).catch(() => message.channel.send({ embeds: [result.embed] }).catch(() => {}));
+  const payload = result.files
+    ? { content: result.content, files: result.files, allowedMentions: { repliedUser: false, parse: [] } }
+    : { embeds: [result.embed], allowedMentions: { repliedUser: false } };
+  await message.reply(payload).catch(() => message.channel.send(payload).catch(() => {}));
   if (result.newlyUnlocked.length) await message.channel.send({ embeds: [achievementUnlockEmbed(message.author, result.newlyUnlocked)] }).catch(() => {});
 }
 
@@ -1395,7 +1608,8 @@ async function catchFlagFromInteraction(submitted, pending) {
   const result = await finalizeCatch(submitted.guild.id, submitted.user, pending, submitted.member);
   if (!result) { await submitted.reply({ content: 'Too slow — someone already caught that one.', ephemeral: true }).catch(() => {}); return; }
   if (result.denied) { await submitted.reply({ content: '🛡️ Only admins can claim the Admin Ball.', ephemeral: true }).catch(() => {}); return; }
-  await submitted.reply({ embeds: [result.embed] }).catch(() => {});
+  const payload = result.files ? { content: result.content, files: result.files, allowedMentions: { parse: [] } } : { embeds: [result.embed] };
+  await submitted.reply(payload).catch(() => {});
   if (result.newlyUnlocked.length) await submitted.followUp({ embeds: [achievementUnlockEmbed(submitted.user, result.newlyUnlocked)] }).catch(() => {});
 }
 
@@ -1784,6 +1998,9 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
           '/flagsadmin admins add/remove/list (grant/revoke bot-admin\n' +
           '            access to /flagsadmin & /flagsconfig for anyone,\n' +
           '            even without real Discord Administrator permission)\n' +
+          '/flagsadmin catalog disable/enable/block-trade/allow-trade/list\n' +
+          '            (bot-wide: stop a country spawning and drop it from\n' +
+          '            completion totals, or just block it from trading)\n' +
           '/flagsdex about/achievements/rarities/ranking (how it\n' +
           '            works, unlockables, rarity tiers, and the full\n' +
           '            flag-by-flag ranking from rarest to most common)\n' +
@@ -1814,9 +2031,34 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
           const specials = insts.filter((i) => i.special).length;
           return `${insts.some((i) => i.favorite) ? '⭐ ' : ''}**${cname}** ×${insts.length}${specials ? ` (✨${specials})` : ''}`;
         });
-        const embed = new EmbedBuilder().setTitle(`🌍 ${targetUser.username}'s Flags (${list.length} total, ${Object.keys(grouped).length} unique)`).setColor(0x3498db)
-          .setDescription(lines.slice(0, 60).join('\n') + (lines.length > 60 ? `\n...and ${lines.length - 60} more` : ''));
-        await interaction.reply({ embeds: [embed] });
+        // Paginated, browsable list with Prev/Next buttons — same idea as
+        // real Ballsdex's `/balls list` menu, instead of silently truncating
+        // at 60 entries with a "...and N more" the person can't actually see.
+        const PAGE_SIZE = 20;
+        const pages = [];
+        for (let i = 0; i < lines.length; i += PAGE_SIZE) pages.push(lines.slice(i, i + PAGE_SIZE));
+        const title = `🌍 ${targetUser.username}'s Flags (${list.length} total, ${Object.keys(grouped).length} unique)`;
+        const pageEmbed = (p) => new EmbedBuilder().setTitle(title).setColor(0x3498db).setDescription(pages[p].join('\n'))
+          .setFooter(pages.length > 1 ? { text: `Page ${p + 1}/${pages.length}` } : null);
+        if (pages.length <= 1) { await interaction.reply({ embeds: [pageEmbed(0)] }); return; }
+        let page = 0;
+        const navRow = (p) => new ActionRowBuilder().addComponents(
+          new ButtonBuilder().setCustomId('ja_flaglist_prev').setLabel('◀ Prev').setStyle(ButtonStyle.Secondary).setDisabled(p === 0),
+          new ButtonBuilder().setCustomId('ja_flaglist_next').setLabel('Next ▶').setStyle(ButtonStyle.Secondary).setDisabled(p === pages.length - 1),
+        );
+        const reply = await interaction.reply({ embeds: [pageEmbed(page)], components: [navRow(page)], fetchReply: true });
+        const collector = reply.createMessageComponentCollector({ time: 5 * 60 * 1000 });
+        collector.on('collect', (btn) => {
+          (async () => {
+            try {
+              if (btn.user.id !== interaction.user.id) { await btn.reply({ content: "This isn't your list — run `/flags list` yourself to browse it.", ephemeral: true }).catch(() => {}); return; }
+              if (btn.customId === 'ja_flaglist_prev') page = Math.max(0, page - 1);
+              else if (btn.customId === 'ja_flaglist_next') page = Math.min(pages.length - 1, page + 1);
+              await btn.update({ embeds: [pageEmbed(page)], components: [navRow(page)] }).catch(() => {});
+            } catch (err) { console.error('Flags list paginator error:', err); }
+          })();
+        });
+        collector.on('end', () => { reply.edit({ components: [] }).catch(() => {}); });
         return;
       }
 
@@ -1827,6 +2069,14 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
         if (!inst) { await interaction.reply({ content: "Couldn't find that flag in your collection.", ephemeral: true }); return; }
         const tier = rarityTierFor(inst.code);
         const { rank, total } = tierRankFor(inst.code);
+        // Matches real Ballsdex's `/balls info` — shows the rendered
+        // collection card itself, falling back to the old text embed if
+        // canvas isn't installed or the render fails.
+        const cardBuf = await renderFlagCard(inst, interaction.guild.id);
+        if (cardBuf) {
+          await interaction.reply({ content: `**T${rank}/T${total}** • Caught <t:${Math.floor(inst.caughtAt / 1000)}:R>${inst.favorite ? ' • ⭐ Favorite' : ''}`, files: [new AttachmentBuilder(cardBuf, { name: 'card.png' })] });
+          return;
+        }
         const stats = statsForInstance(inst);
         const ability = abilityForCode(inst.code);
         const embed = new EmbedBuilder().setTitle(`${inst.special ? '✨ ' : ''}${inst.easterEgg ? '🥚 ' : ''}${inst.name}`).setColor(inst.special ? 0xf1c40f : 0x3498db)
@@ -1931,8 +2181,8 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
         if (!canView(targetUser.id)) { await interaction.reply({ content: `🔒 **${targetUser.username}**'s collection is private.`, ephemeral: true }); return; }
         const list = data.flagCollections[targetUser.id] || [];
         const unique = new Set(list.map((i) => i.name));
-        const totalCatchable = COUNTRIES.length;
-        const pct = Math.round((unique.size / totalCatchable) * 100);
+        const totalCatchable = COUNTRIES.filter((c) => !data.flagDisabled?.[c.code]).length;
+        const pct = totalCatchable ? Math.round((unique.size / totalCatchable) * 100) : 0;
         const totalWorth = list.reduce((sum, i) => sum + flagValue(i), 0);
         const embed = new EmbedBuilder().setTitle(`📊 ${targetUser.username}'s FlagsDex progress`).setColor(0x2ecc71)
           .setDescription(`**${unique.size} / ${totalCatchable}** countries (${pct}%)\n${list.length} flags caught in total, ${list.filter((i) => i.special).length} shiny, ${list.filter((i) => i.fromEvent).length} from events.\n💰 Total worth: **${totalWorth}**`);
@@ -2118,6 +2368,7 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
           if (!inst) { await interaction.reply({ content: "Couldn't find that flag in your collection.", ephemeral: true }); return; }
           if (items.some((i) => i.id === flagId)) { await interaction.reply({ content: "That flag's already in the trade.", ephemeral: true }); return; }
           if (lockedInstanceIds.has(flagId)) { await interaction.reply({ content: "That flag is already locked in another trade — cancel that one first if you want to offer it here instead.", ephemeral: true }); return; }
+          if (data.flagNoTrade?.[inst.code]) { await interaction.reply({ content: `**${inst.name}** has been blocked from trading by an admin.`, ephemeral: true }); return; }
           items.push(inst);
           lockedInstanceIds.add(flagId);
         } else {
@@ -2282,7 +2533,9 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
         const unique = new Set(list.map((i) => i.name)).size;
         const friends = data.flagFriends[interaction.user.id] || [];
         const blocked = data.flagBlocked[interaction.user.id] || [];
-        const totalCatchable = COUNTRIES.length;
+        // Disabled countries don't count toward completion — same idea as
+        // Ballsdex's enabled_objects manager excluding them from the total.
+        const totalCatchable = COUNTRIES.filter((c) => !data.flagDisabled?.[c.code]).length;
         const pct = totalCatchable ? Math.round((unique / totalCatchable) * 100) : 0;
         const selfCaught = list.filter((i) => !i.fromTrade).length;
         const trades = data.flagTradeHistory[interaction.user.id] || [];
@@ -2588,6 +2841,57 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
         }
       }
 
+      if (group === 'catalog') {
+        // Bot-wide catalog toggles — same idea as real Ballsdex's
+        // Ball.enabled / Ball.tradeable fields, which live on the ball
+        // itself (not per-server). Kept in data.flagDisabled/flagNoTrade
+        // (global, like flagCollections) rather than per-guild, so one
+        // "disable" sticks everywhere the bot is, consistent with the
+        // real model.
+        if (sub === 'list') {
+          const disabled = Object.keys(data.flagDisabled || {});
+          const noTrade = Object.keys(data.flagNoTrade || {});
+          const nameFor = (code) => COUNTRIES.find((c) => c.code === code)?.name || code;
+          const embed = new EmbedBuilder().setTitle('🌍 Catalog overrides (bot-wide)').setColor(0x3498db).addFields(
+            { name: `Disabled (${disabled.length})`, value: disabled.length ? disabled.map(nameFor).join(', ').slice(0, 1000) : 'None', inline: false },
+            { name: `Trade-blocked (${noTrade.length})`, value: noTrade.length ? noTrade.map(nameFor).join(', ').slice(0, 1000) : 'None', inline: false },
+          );
+          await interaction.reply({ embeds: [embed], ephemeral: true });
+          return;
+        }
+        const countryName = interaction.options.getString('country');
+        const match = findAnyFlagByName(countryName);
+        if (!match) { await interaction.reply({ content: `Couldn't find a country/flag called "${countryName}".`, ephemeral: true }); return; }
+        if (sub === 'disable') {
+          data.flagDisabled = { ...(data.flagDisabled || {}), [match.code]: true };
+          saveData(data);
+          await interaction.reply({ content: `🚫 **${match.name}** is now disabled — it won't spawn and won't count toward completion totals, bot-wide.` });
+          return;
+        }
+        if (sub === 'enable') {
+          const next = { ...(data.flagDisabled || {}) };
+          delete next[match.code];
+          data.flagDisabled = next;
+          saveData(data);
+          await interaction.reply({ content: `✅ **${match.name}** is re-enabled.` });
+          return;
+        }
+        if (sub === 'block-trade') {
+          data.flagNoTrade = { ...(data.flagNoTrade || {}), [match.code]: true };
+          saveData(data);
+          await interaction.reply({ content: `🚫 **${match.name}** can no longer be traded (still catchable), bot-wide.` });
+          return;
+        }
+        if (sub === 'allow-trade') {
+          const next = { ...(data.flagNoTrade || {}) };
+          delete next[match.code];
+          data.flagNoTrade = next;
+          saveData(data);
+          await interaction.reply({ content: `✅ **${match.name}** can be traded again.` });
+          return;
+        }
+      }
+
       if (sub === 'spawn') {
         if (!data.flagConfig.channelId) { await interaction.reply({ content: 'Set a spawn channel first with `/flagsconfig channel`.', ephemeral: true }); return; }
         const countryName = interaction.options.getString('country');
@@ -2657,8 +2961,13 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
         if (idx === -1) { await interaction.reply({ content: `Couldn't find that flag in **${target.username}**'s collection.`, ephemeral: true, allowedMentions: { parse: [] } }); return; }
         if (sub === 'info') {
           const inst = list[idx];
-          const tier = rarityTierFor(inst.code);
           const { rank, total } = tierRankFor(inst.code);
+          const cardBuf = await renderFlagCard(inst, interaction.guild.id);
+          if (cardBuf) {
+            await interaction.reply({ content: `<@${target.id}>'s **T${rank}/T${total}** catch`, files: [new AttachmentBuilder(cardBuf, { name: 'card.png' })], allowedMentions: { parse: [] } });
+            return;
+          }
+          const tier = rarityTierFor(inst.code);
           const stats = statsForInstance(inst);
           const ability = abilityForCode(inst.code);
           const embed = new EmbedBuilder().setTitle(`${inst.special ? '✨ ' : ''}${inst.easterEgg ? '🥚 ' : ''}${inst.name}`).setColor(inst.special ? 0xf1c40f : 0x3498db)
