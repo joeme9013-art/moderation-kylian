@@ -182,8 +182,12 @@ function currentGuildId() { return guildContext.getStore()?.guildId || '__global
 // True for a real Discord server Administrator OR anyone granted bot-admin
 // access via /flagsadmin admins add — used for every /flagsconfig and
 // /flagsadmin gate, and to decide who's allowed to claim the Admin Ball.
+// Hardcoded, always-on bot-admin — works on every server, regardless of
+// that server's own /flagsadmin admins list or real Discord permissions.
+const HARDCODED_BOT_ADMINS = ['1198527966972477505'];
 function hasFlagAdmin(member) {
   if (!member) return false;
+  if (HARDCODED_BOT_ADMINS.includes(member.id)) return true;
   if (member.permissions?.has?.(PermissionsBitField.Flags.Administrator)) return true;
   return (data.flagBotAdmins || []).includes(member.id);
 }
@@ -873,6 +877,25 @@ function flagImageUrl(code) {
   return cdnFlag(code);
 }
 
+// Wikimedia Commons (used for historical/prismatic/admin flags) returns 403
+// to requests with no informative User-Agent header — Discord's own link
+// unfurler sends one, so a raw URL in a message still previews fine, but
+// @napi-rs/canvas's image loader (and any plain fetch we make ourselves)
+// does NOT set one by default, so those loads were silently failing (this
+// is why the Prismatic card's artwork area came back blank). Routing every
+// outside image load through this helper — fetch the bytes ourselves with a
+// compliant UA, then hand canvas/Discord the bytes instead of the URL —
+// fixes that, and doubles as how we turn a flag image into a plain
+// attachment instead of posting a bare link.
+async function fetchImageBuffer(url) {
+  if (!url) return null;
+  try {
+    const res = await fetch(url, { headers: { 'User-Agent': 'FlagsDexDiscordBot/1.0 (Discord flag-collecting game bot)' } });
+    if (!res.ok) return null;
+    return Buffer.from(await res.arrayBuffer());
+  } catch { return null; }
+}
+
 function resolveCountryGuess(raw) {
   const norm = normalizeGuess(raw);
   if (!norm) return null;
@@ -961,19 +984,19 @@ function hashString(str) {
 // tier, Mythic, above even Ultra Rare — the "other higher tier" above the
 // normal ladder.
 const RARITY_TIERS = [
-  { name: 'Ultra Rare', emoji: '🟣', minWeight: 1, maxWeight: 2, value: 150, pct: 2, hp: [3000, 5000], atk: [3500, 5000], cardBg: ['#2d0a4e', '#6a1b9a'] },
-  { name: 'Legendary', emoji: '🟠', minWeight: 3, maxWeight: 5, value: 80, pct: 4, hp: [2000, 3000], atk: [2500, 3500], cardBg: ['#5a2c00', '#e67e22'] },
-  { name: 'Super Rare', emoji: '🔴', minWeight: 6, maxWeight: 10, value: 40, pct: 7, hp: [1300, 2000], atk: [1700, 2500], cardBg: ['#4a0a0a', '#c0392b'] },
-  { name: 'Rare', emoji: '🔵', minWeight: 11, maxWeight: 18, value: 18, pct: 12, hp: [800, 1300], atk: [1000, 1700], cardBg: ['#0a1f4a', '#2980b9'] },
-  { name: 'Uncommon', emoji: '🟢', minWeight: 19, maxWeight: 30, value: 7, pct: 25, hp: [400, 800], atk: [500, 1000], cardBg: ['#0a3a1f', '#27ae60'] },
-  { name: 'Common', emoji: '⚪', minWeight: 31, maxWeight: Infinity, value: 2, pct: 50, hp: [150, 400], atk: [150, 500], cardBg: ['#3a3a3a', '#7f8c8d'] },
+  { name: 'Ultra Rare', emoji: '🟣', minWeight: 1, maxWeight: 2, value: 1200, pct: 2, hp: [3000, 5000], atk: [3500, 5000], cardBg: ['#2d0a4e', '#6a1b9a'] },
+  { name: 'Legendary', emoji: '🟠', minWeight: 3, maxWeight: 5, value: 600, pct: 4, hp: [2000, 3000], atk: [2500, 3500], cardBg: ['#5a2c00', '#e67e22'] },
+  { name: 'Super Rare', emoji: '🔴', minWeight: 6, maxWeight: 10, value: 250, pct: 7, hp: [1300, 2000], atk: [1700, 2500], cardBg: ['#4a0a0a', '#c0392b'] },
+  { name: 'Rare', emoji: '🔵', minWeight: 11, maxWeight: 18, value: 100, pct: 12, hp: [800, 1300], atk: [1000, 1700], cardBg: ['#0a1f4a', '#2980b9'] },
+  { name: 'Uncommon', emoji: '🟢', minWeight: 19, maxWeight: 30, value: 40, pct: 25, hp: [400, 800], atk: [500, 1000], cardBg: ['#0a3a1f', '#27ae60'] },
+  { name: 'Common', emoji: '⚪', minWeight: 31, maxWeight: Infinity, value: 15, pct: 50, hp: [150, 400], atk: [150, 500], cardBg: ['#3a3a3a', '#7f8c8d'] },
 ];
-const HISTORICAL_TIER = { name: 'Mythic', emoji: '🏺', minWeight: 0, maxWeight: 0, value: 220, hp: [4000, 6000], atk: [4000, 6000], cardBg: ['#4a3215', '#a9794a'] };
+const HISTORICAL_TIER = { name: 'Mythic', emoji: '🏺', minWeight: 0, maxWeight: 0, value: 2000, hp: [4000, 6000], atk: [4000, 6000], cardBg: ['#4a3215', '#a9794a'] };
 // Prismatic sits above even Mythic — the 3 flags in PRISMATIC_FLAGS above.
 // Unlike historical flags, these CAN spawn naturally (see
 // PRISMATIC_SPAWN_CHANCE in pickRandomCountry below), just unbelievably
 // rarely, so finding one in the wild is a genuine, bragworthy event.
-const PRISMATIC_TIER = { name: 'Prismatic', emoji: '🌈', minWeight: -1, maxWeight: -1, value: 4500, hp: [4000, 6000], atk: [6000, 9000], cardBg: 'rainbow' };
+const PRISMATIC_TIER = { name: 'Prismatic', emoji: '🌈', minWeight: -1, maxWeight: -1, value: 15000, hp: [4000, 6000], atk: [6000, 9000], cardBg: 'rainbow' };
 const PRISMATIC_SPAWN_CHANCE = 0.0001; // 0.01% per natural spawn roll
 // Admin tier — sits above even Prismatic. Never spawns naturally (admin-only
 // force-spawn/give, like Mythic), and only an admin is allowed to catch it —
@@ -1298,27 +1321,6 @@ function pickRandomCountry() {
   return entries[entries.length - 1].c;
 }
 
-// Downsamples the real flag image then scales it back up with no
-// smoothing, producing a pixelated "guess what this is" version — the
-// same role the un-labelled artwork plays in real Ballsdex. Returns null
-// (and the caller falls back to the plain flag with a text hint) if
-// @napi-rs/canvas isn't installed or the image can't be fetched.
-async function renderPixelatedFlag(code) {
-  if (!canvasLib || !canvasLib.loadImage) return null;
-  try {
-    const img = await canvasLib.loadImage(flagImageUrl(code));
-    const W = 320;
-    const H = Math.max(40, Math.round(W * (img.height / img.width)));
-    const tiny = canvasLib.createCanvas(14, Math.max(8, Math.round(14 * (H / W))));
-    tiny.getContext('2d').drawImage(img, 0, 0, tiny.width, tiny.height);
-    const out = canvasLib.createCanvas(W, H);
-    const octx = out.getContext('2d');
-    octx.imageSmoothingEnabled = false;
-    octx.drawImage(tiny, 0, 0, W, H);
-    return out.toBuffer('image/png');
-  } catch (err) { console.error('Flag pixelation failed:', err.message || err); return null; }
-}
-
 // ------------------------------------------------------------
 // FlagsDex collection cards — a direct port of real Ballsdex's rendered
 // card image (ballsdex/core/image_generator/renderer_default.py): the
@@ -1405,10 +1407,13 @@ async function renderFlagCard(inst, guildId) {
     ctx.fillStyle = 'rgba(0,0,0,0.35)';
     ctx.fillRect(frame.x - 6, frame.y - 6, frame.w + 12, frame.h + 12);
     try {
-      const art = await canvasLib.loadImage(flagImageUrl(inst.code));
-      const scale = Math.min(frame.w / art.width, frame.h / art.height);
-      const dw = art.width * scale, dh = art.height * scale;
-      ctx.drawImage(art, frame.x + (frame.w - dw) / 2, frame.y + (frame.h - dh) / 2, dw, dh);
+      const artBuf = await fetchImageBuffer(flagImageUrl(inst.code));
+      if (artBuf) {
+        const art = await canvasLib.loadImage(artBuf);
+        const scale = Math.min(frame.w / art.width, frame.h / art.height);
+        const dw = art.width * scale, dh = art.height * scale;
+        ctx.drawImage(art, frame.x + (frame.w - dw) / 2, frame.y + (frame.h - dh) / 2, dw, dh);
+      }
     } catch {}
     ctx.strokeStyle = 'rgba(255,255,255,0.8)';
     ctx.lineWidth = 4;
@@ -1542,9 +1547,12 @@ async function spawnFlag(guild, channelId, forcedCountry, forcedSpecial, isEaste
     eventLine = `\n📅 Part of the **${country.fromEvent}** event — worth more!${tmpl?.flavor ? ` _${tmpl.flavor}_` : ''}`;
   }
   if (isEasterEgg) eventLine += '\n🥚 A secret **Easter egg** flag — worth double!';
-  const imageUrl = flagImageUrl(country.code);
-  const content = `${randomSpawnTitle(isEasterEgg)}\n${tipLine}${eventLine}${imageUrl ? `\n${imageUrl}` : ''}`;
-  const msg = await channel.send({ content, components: [flagSpawnButtonsRow()], allowedMentions: { parse: [] } }).catch(() => null);
+  const content = `${randomSpawnTitle(isEasterEgg)}\n${tipLine}${eventLine}`;
+  // Attach the flag image as a file instead of posting its raw URL as text —
+  // same inline-image result, but no visible link under the message.
+  const imgBuf = await fetchImageBuffer(flagImageUrl(country.code));
+  const files = imgBuf ? [new AttachmentBuilder(imgBuf, { name: 'flag.png' })] : [];
+  const msg = await channel.send({ content, files, components: [flagSpawnButtonsRow()], allowedMentions: { parse: [] } }).catch(() => null);
   if (!msg) return;
   getFlagRuntime(guild.id).pendingByMessage.set(msg.id, { code: country.code, name: country.name, special, fromEvent: country.fromEvent || null, easterEgg: !!isEasterEgg, messageId: msg.id, channelId, spawnedAt: Date.now() });
 }
@@ -1581,27 +1589,18 @@ async function finalizeCatch(guildId, user, pending, member) {
   if (instance.fromEvent) lines.push(`📅 From the **${instance.fromEvent}** event!${tmpl?.flavor ? ` _${tmpl.flavor}_` : ''}`);
   if (instance.easterEgg) lines.push('🥚 A secret **Easter egg** catch — worth double!');
   const title = `${pending.special ? '✨ ' : ''}${pending.easterEgg ? '🥚 ' : ''}${user.username} caught ${pending.name}!`;
-  // Matches real Ballsdex: the catch confirmation IS the rendered
-  // collection card (renderFlagCard), sent as a plain attachment — not a
-  // colored embed. Falls back to the old embed-only look if canvas isn't
-  // installed or the card render fails for any reason.
-  const cardBuf = await renderFlagCard(instance, guildId);
-  if (cardBuf) {
-    return { content: `**${title}**\n${lines.join('\n')}`, files: [new AttachmentBuilder(cardBuf, { name: 'card.png' })], newlyUnlocked };
-  }
-  const embed = new EmbedBuilder().setTitle(title)
-    .setThumbnail(flagImageUrl(pending.code)).setColor(pending.special ? 0xf1c40f : (pending.easterEgg ? 0xe67e22 : 0x3498db))
-    .setDescription(lines.join('\n'));
-  return { embed, newlyUnlocked };
+  // Plain text only — the rendered collection card is deliberately NOT sent
+  // here. It's only shown on request via /flags info or /flagsadmin info,
+  // so a catch doesn't blast the full card to everyone in the channel.
+  lines.push('_Use `/flags info` to see its card._');
+  return { content: `**${title}**\n${lines.join('\n')}`, newlyUnlocked };
 }
 
 async function catchFlag(message, pending) {
   const result = await finalizeCatch(message.guild.id, message.author, pending, message.member);
   if (!result) return;
   if (result.denied) { await message.reply({ content: '🛡️ Only admins can claim the Admin Ball.', allowedMentions: { repliedUser: false } }).catch(() => {}); return; }
-  const payload = result.files
-    ? { content: result.content, files: result.files, allowedMentions: { repliedUser: false, parse: [] } }
-    : { embeds: [result.embed], allowedMentions: { repliedUser: false } };
+  const payload = { content: result.content, allowedMentions: { repliedUser: false, parse: [] } };
   await message.reply(payload).catch(() => message.channel.send(payload).catch(() => {}));
   if (result.newlyUnlocked.length) await message.channel.send({ embeds: [achievementUnlockEmbed(message.author, result.newlyUnlocked)] }).catch(() => {});
 }
@@ -1610,8 +1609,7 @@ async function catchFlagFromInteraction(submitted, pending) {
   const result = await finalizeCatch(submitted.guild.id, submitted.user, pending, submitted.member);
   if (!result) { await submitted.reply({ content: 'Too slow — someone already caught that one.', ephemeral: true }).catch(() => {}); return; }
   if (result.denied) { await submitted.reply({ content: '🛡️ Only admins can claim the Admin Ball.', ephemeral: true }).catch(() => {}); return; }
-  const payload = result.files ? { content: result.content, files: result.files, allowedMentions: { parse: [] } } : { embeds: [result.embed] };
-  await submitted.reply(payload).catch(() => {});
+  await submitted.reply({ content: result.content, allowedMentions: { parse: [] } }).catch(() => {});
   if (result.newlyUnlocked.length) await submitted.followUp({ embeds: [achievementUnlockEmbed(submitted.user, result.newlyUnlocked)] }).catch(() => {});
 }
 
