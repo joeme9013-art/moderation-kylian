@@ -638,7 +638,9 @@ const slashCommands = [
       .addBooleanOption((o) => o.setName('on').setDescription('Enabled?').setRequired(true)))
     .addSubcommand((s) => s.setName('tips').setDescription('Turn the "type the name to catch it" hint on or off.')
       .addBooleanOption((o) => o.setName('on').setDescription('Show tips?').setRequired(true)))
-    .addSubcommand((s) => s.setName('status').setDescription('Show the current FlagsDex configuration.')),
+    .addSubcommand((s) => s.setName('status').setDescription('Show the current FlagsDex configuration.'))
+    .addSubcommand((s) => s.setName('cardcolor').setDescription('Set (or clear) a custom accent color for ordinary collection cards here.')
+      .addStringOption((o) => o.setName('hex').setDescription('Hex color like #3498db — leave blank to reset to the default rarity colors').setRequired(false))),
 
   new SlashCommandBuilder().setName('flagsadmin').setDescription('Admins: the full FlagsDex admin toolkit.')
     .addSubcommand((s) => s.setName('spawn').setDescription('Force a flag to spawn right now — any country, any historical flag.')
@@ -1982,7 +1984,9 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
           '/vc join/say/leave (join a voice channel and speak out loud\n' +
           '            using text-to-speech)\n' +
           '/collector settings/info, /collector friend, /collector block\n' +
-          '/flagsconfig (admins: set up the FlagsDex spawn channel)\n' +
+          '/flagsconfig (admins: set up the FlagsDex spawn channel,\n' +
+          '            tips, lockdown, and cardcolor for a custom\n' +
+          '            collection-card accent color)\n' +
           '/flagsadmin (admins: spawn/give any flag incl. historical\n' +
           '            ones — optionally tagged shiny and/or with a saved\n' +
           '            event — blacklist, rarity, lockdown, events, etc.)\n' +
@@ -2647,8 +2651,23 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
           { name: 'Tips', value: cfg.tips ? 'On' : 'Off', inline: true },
           { name: 'Lockdown', value: cfg.lockdown ? '🔒 Yes' : 'No', inline: true },
           { name: 'Spawn interval', value: `${cfg.minMinutes}-${cfg.maxMinutes} minutes`, inline: true },
+          { name: 'Card color', value: cfg.cardColor ? cfg.cardColor : '_default (per-rarity)_', inline: true },
         );
         await interaction.reply({ embeds: [embed] });
+        return;
+      }
+      if (sub === 'cardcolor') {
+        const hex = interaction.options.getString('hex');
+        if (!hex) {
+          cfg.cardColor = null;
+          saveData(data);
+          await interaction.reply({ content: '✅ Card color reset — ordinary cards will use the default per-rarity colors again.' });
+          return;
+        }
+        if (!/^#?[0-9a-fA-F]{6}$/.test(hex)) { await interaction.reply({ content: 'That doesn\'t look like a hex color — try something like `#3498db`.', ephemeral: true }); return; }
+        cfg.cardColor = hex.startsWith('#') ? hex : `#${hex}`;
+        saveData(data);
+        await interaction.reply({ content: `✅ Ordinary collection cards here will now use **${cfg.cardColor}** as their accent color.` });
         return;
       }
     }
