@@ -1738,12 +1738,20 @@ function nameForCode(code) {
   if (typeof code === 'string' && code.startsWith('custom:')) return data.flagCustom[code]?.name || code;
   return COUNTRIES.find((c) => c.code === code)?.name || code;
 }
-function tradeEmbed(session) {
+// Flat, no-embed-box trade view — matches real Ballsdex's TradeMenu, which
+// is built entirely out of plain markdown TextDisplay sections, not a
+// colored embed.
+function tradeMessageContent(session, footer, lead) {
   const sideText = (items) => (items.length ? items.map((i) => `${i.special ? '✨ ' : ''}${i.name}`).join('\n') : '_nothing yet_');
-  return new EmbedBuilder().setTitle('🔄 Flag Trade').setColor(0xe67e22).addFields(
-    { name: `<@${session.userA}>${session.lockedA ? ' ✅ locked in' : ''}`, value: sideText(session.itemsA), inline: true },
-    { name: `<@${session.userB}>${session.lockedB ? ' ✅ locked in' : ''}`, value: sideText(session.itemsB), inline: true },
-  );
+  return [
+    lead || null,
+    '## 🔄 Flag Trade',
+    `### <@${session.userA}>'s proposal${session.lockedA ? ' ✅ locked in' : ''}`,
+    sideText(session.itemsA),
+    `### <@${session.userB}>'s proposal${session.lockedB ? ' ✅ locked in' : ''}`,
+    sideText(session.itemsB),
+    footer ? `-# ${footer}` : null,
+  ].filter(Boolean).join('\n');
 }
 function tradeButtonsRow() {
   return new ActionRowBuilder().addComponents(
@@ -1759,7 +1767,7 @@ async function updateTradeMessage(session, extra) {
   try {
     const channel = client.channels.cache.get(session.channelId);
     const msg = channel && await channel.messages.fetch(session.messageId).catch(() => null);
-    if (msg) await msg.edit({ embeds: [extra?.footer ? tradeEmbed(session).setFooter({ text: extra.footer }) : tradeEmbed(session)], components: extra?.done ? [] : [tradeButtonsRow()] });
+    if (msg) await msg.edit({ content: tradeMessageContent(session, extra?.footer), embeds: [], components: extra?.done ? [] : [tradeButtonsRow()] });
   } catch (err) { console.error('Trade message update failed:', err); }
 }
 function recordTradeHistory(guildId, userId, withUserId, gave, got) {
@@ -2041,16 +2049,17 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
         const PAGE_SIZE = 20;
         const pages = [];
         for (let i = 0; i < lines.length; i += PAGE_SIZE) pages.push(lines.slice(i, i + PAGE_SIZE));
-        const title = `🌍 ${targetUser.username}'s Flags (${list.length} total, ${Object.keys(grouped).length} unique)`;
-        const pageEmbed = (p) => new EmbedBuilder().setTitle(title).setColor(0x3498db).setDescription(pages[p].join('\n'))
-          .setFooter(pages.length > 1 ? { text: `Page ${p + 1}/${pages.length}` } : null);
-        if (pages.length <= 1) { await interaction.reply({ embeds: [pageEmbed(0)] }); return; }
+        const title = `## 🌍 ${targetUser.username}'s Flags (${list.length} total, ${Object.keys(grouped).length} unique)`;
+        // Flat, plain-text pages — matches real Ballsdex's `/balls list`,
+        // which is a markdown TextDisplay list, not a colored embed box.
+        const pageContent = (p) => [title, pages[p].join('\n'), pages.length > 1 ? `-# Page ${p + 1}/${pages.length}` : null].filter(Boolean).join('\n');
+        if (pages.length <= 1) { await interaction.reply({ content: pageContent(0) }); return; }
         let page = 0;
         const navRow = (p) => new ActionRowBuilder().addComponents(
           new ButtonBuilder().setCustomId('ja_flaglist_prev').setLabel('◀ Prev').setStyle(ButtonStyle.Secondary).setDisabled(p === 0),
           new ButtonBuilder().setCustomId('ja_flaglist_next').setLabel('Next ▶').setStyle(ButtonStyle.Secondary).setDisabled(p === pages.length - 1),
         );
-        const reply = await interaction.reply({ embeds: [pageEmbed(page)], components: [navRow(page)], fetchReply: true });
+        const reply = await interaction.reply({ content: pageContent(page), components: [navRow(page)], fetchReply: true });
         const collector = reply.createMessageComponentCollector({ time: 5 * 60 * 1000 });
         collector.on('collect', (btn) => {
           (async () => {
@@ -2058,7 +2067,7 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
               if (btn.user.id !== interaction.user.id) { await btn.reply({ content: "This isn't your list — run `/flags list` yourself to browse it.", ephemeral: true }).catch(() => {}); return; }
               if (btn.customId === 'ja_flaglist_prev') page = Math.max(0, page - 1);
               else if (btn.customId === 'ja_flaglist_next') page = Math.min(pages.length - 1, page + 1);
-              await btn.update({ embeds: [pageEmbed(page)], components: [navRow(page)] }).catch(() => {});
+              await btn.update({ content: pageContent(page), components: [navRow(page)] }).catch(() => {});
             } catch (err) { console.error('Flags list paginator error:', err); }
           })();
         });
@@ -2188,9 +2197,13 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
         const totalCatchable = COUNTRIES.filter((c) => !data.flagDisabled?.[c.code]).length;
         const pct = totalCatchable ? Math.round((unique.size / totalCatchable) * 100) : 0;
         const totalWorth = list.reduce((sum, i) => sum + flagValue(i), 0);
-        const embed = new EmbedBuilder().setTitle(`📊 ${targetUser.username}'s FlagsDex progress`).setColor(0x2ecc71)
-          .setDescription(`**${unique.size} / ${totalCatchable}** countries (${pct}%)\n${list.length} flags caught in total, ${list.filter((i) => i.special).length} shiny, ${list.filter((i) => i.fromEvent).length} from events.\n💰 Total worth: **${totalWorth}**`);
-        await interaction.reply({ embeds: [embed] });
+        const content = [
+          `## 📊 ${targetUser.username}'s FlagsDex progress`,
+          `**${unique.size} / ${totalCatchable}** countries (${pct}%)`,
+          `${list.length} flags caught in total, ${list.filter((i) => i.special).length} shiny, ${list.filter((i) => i.fromEvent).length} from events.`,
+          `💰 Total worth: **${totalWorth}**`,
+        ].join('\n');
+        await interaction.reply({ content });
         return;
       }
 
@@ -2285,7 +2298,7 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
         const key = tradeKey(guild.id, interaction.user.id, target.id);
         const session = { guildId: guild.id, userA: interaction.user.id, userB: target.id, itemsA: [], itemsB: [], lockedA: false, lockedB: false, messageId: null, channelId: interaction.channelId };
         activeTrades.set(key, session);
-        const reply = await interaction.reply({ content: `🔄 Trade started between <@${interaction.user.id}> and <@${target.id}>! Use \`/trade add\` to offer flags, then both lock in.`, embeds: [tradeEmbed(session)], components: [tradeButtonsRow()], fetchReply: true, allowedMentions: { parse: [] } });
+        const reply = await interaction.reply({ content: tradeMessageContent(session, null, `Trade started between <@${interaction.user.id}> and <@${target.id}>! Use \`/trade add\` to offer flags, then both lock in.`), components: [tradeButtonsRow()], fetchReply: true, allowedMentions: { parse: [] } });
         session.messageId = reply.id;
 
         const collector = reply.createMessageComponentCollector({ time: 10 * 60 * 1000 });
@@ -2298,7 +2311,7 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
               if (btn.customId === 'ja_trade_cancel') {
                 unlockSessionItems(s);
                 activeTrades.delete(key);
-                await btn.update({ embeds: [tradeEmbed(s).setFooter({ text: `Cancelled by ${btn.user.username}` })], components: [] }).catch(() => {});
+                await btn.update({ content: tradeMessageContent(s, `Cancelled by ${btn.user.username}`), embeds: [], components: [] }).catch(() => {});
                 collector.stop();
                 return;
               }
@@ -2333,13 +2346,13 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
                   saveData(data);
                   unlockSessionItems(s);
                   activeTrades.delete(key);
-                  await btn.update({ embeds: [tradeEmbed(s).setFooter({ text: '✅ Trade complete!' })], components: [] }).catch(() => {});
+                  await btn.update({ content: tradeMessageContent(s, '✅ Trade complete!'), embeds: [], components: [] }).catch(() => {});
                   if (newlyA.length) await btn.followUp({ content: `<@${s.userA}>`, embeds: [achievementUnlockEmbed({ username: btn.guild.members.cache.get(s.userA)?.user?.username || 'Trader' }, newlyA)], allowedMentions: { users: [s.userA] } }).catch(() => {});
                   if (newlyB.length) await btn.followUp({ content: `<@${s.userB}>`, embeds: [achievementUnlockEmbed({ username: btn.guild.members.cache.get(s.userB)?.user?.username || 'Trader' }, newlyB)], allowedMentions: { users: [s.userB] } }).catch(() => {});
                   collector.stop();
                   return;
                 }
-                await btn.update({ embeds: [tradeEmbed(s)], components: [tradeButtonsRow()] }).catch(() => {});
+                await btn.update({ content: tradeMessageContent(s), embeds: [], components: [tradeButtonsRow()] }).catch(() => {});
               }
             } catch (err) { console.error('Trade collector error:', err); }
           })();
