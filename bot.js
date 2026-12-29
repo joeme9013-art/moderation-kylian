@@ -1544,7 +1544,10 @@ async function spawnFlag(guild, channelId, forcedCountry, forcedSpecial, isEaste
   let eventLine = '';
   if (country.fromEvent) {
     const tmpl = data.flagEvents[country.fromEvent];
-    eventLine = `\n📅 Part of the **${country.fromEvent}** event — worth more!${tmpl?.flavor ? ` _${tmpl.flavor}_` : ''}`;
+    // Always say the event's phrase, even when the admin never set a custom
+    // one — falls back to a generic line instead of silently dropping it.
+    const phrase = tmpl?.flavor || `A special **${country.fromEvent}** catch!`;
+    eventLine = `\n📅 Part of the **${country.fromEvent}** event — worth more! _${phrase}_`;
   }
   if (isEasterEgg) eventLine += '\n🥚 A secret **Easter egg** flag — worth double!';
   const content = `${randomSpawnTitle(isEasterEgg)}\n${tipLine}${eventLine}`;
@@ -1586,13 +1589,16 @@ async function finalizeCatch(guildId, user, pending, member) {
   const lines = [catchTag(instance)];
   lines.push(pending.special ? 'A **shiny** catch — lucky!' : 'Added to their collection.');
   lines.push(`${tier.emoji} **${tier.name}** — worth **${value}**.`);
-  if (instance.fromEvent) lines.push(`📅 From the **${instance.fromEvent}** event!${tmpl?.flavor ? ` _${tmpl.flavor}_` : ''}`);
+  if (instance.fromEvent) {
+    // Always say the event's phrase, same fallback as the spawn message.
+    const phrase = tmpl?.flavor || `A special **${instance.fromEvent}** catch!`;
+    lines.push(`📅 From the **${instance.fromEvent}** event! _${phrase}_`);
+  }
   if (instance.easterEgg) lines.push('🥚 A secret **Easter egg** catch — worth double!');
   const title = `${pending.special ? '✨ ' : ''}${pending.easterEgg ? '🥚 ' : ''}${user.username} caught ${pending.name}!`;
   // Plain text only — the rendered collection card is deliberately NOT sent
   // here. It's only shown on request via /flags info or /flagsadmin info,
   // so a catch doesn't blast the full card to everyone in the channel.
-  lines.push('_Use `/flags info` to see its card._');
   return { content: `**${title}**\n${lines.join('\n')}`, newlyUnlocked };
 }
 
@@ -1602,7 +1608,7 @@ async function catchFlag(message, pending) {
   if (result.denied) { await message.reply({ content: '🛡️ Only admins can claim the Admin Ball.', allowedMentions: { repliedUser: false } }).catch(() => {}); return; }
   const payload = { content: result.content, allowedMentions: { repliedUser: false, parse: [] } };
   await message.reply(payload).catch(() => message.channel.send(payload).catch(() => {}));
-  if (result.newlyUnlocked.length) await message.channel.send({ embeds: [achievementUnlockEmbed(message.author, result.newlyUnlocked)] }).catch(() => {});
+  if (result.newlyUnlocked.length) await message.channel.send({ content: achievementUnlockText(message.author, result.newlyUnlocked) }).catch(() => {});
 }
 
 async function catchFlagFromInteraction(submitted, pending) {
@@ -1610,7 +1616,7 @@ async function catchFlagFromInteraction(submitted, pending) {
   if (!result) { await submitted.reply({ content: 'Too slow — someone already caught that one.', ephemeral: true }).catch(() => {}); return; }
   if (result.denied) { await submitted.reply({ content: '🛡️ Only admins can claim the Admin Ball.', ephemeral: true }).catch(() => {}); return; }
   await submitted.reply({ content: result.content, allowedMentions: { parse: [] } }).catch(() => {});
-  if (result.newlyUnlocked.length) await submitted.followUp({ embeds: [achievementUnlockEmbed(submitted.user, result.newlyUnlocked)] }).catch(() => {});
+  if (result.newlyUnlocked.length) await submitted.followUp({ content: achievementUnlockText(submitted.user, result.newlyUnlocked) }).catch(() => {});
 }
 
 async function handleFlagMessage(message) {
@@ -1833,10 +1839,8 @@ function checkAchievements(userId) {
   const store = (data.guilds[currentGuildId()] ??= newGuildStore());
   return checkAchievementsForStore(store, data.global, userId);
 }
-function achievementUnlockEmbed(user, newly) {
-  return new EmbedBuilder().setTitle('🏆 Achievement Unlocked!').setColor(0xf1c40f)
-    .setDescription(newly.map((a) => `${a.emoji} **${a.name}** — ${a.desc}`).join('\n'))
-    .setFooter({ text: user.username });
+function achievementUnlockText(user, newly) {
+  return `## 🏆 Achievement Unlocked!\n${newly.map((a) => `${a.emoji} **${a.name}** — ${a.desc}`).join('\n')}\n-# ${user.username}`;
 }
 
 // Owner-only commands (/commentary, /execute). Only this Discord user id may use them.
@@ -2113,9 +2117,7 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
         const list = data.flagCollections[targetUser.id] || [];
         if (!list.length) { await interaction.reply({ content: `${targetUser.id === interaction.user.id ? "You haven't" : `**${targetUser.username}** hasn't`} caught any flags yet.`, ephemeral: true, allowedMentions: { parse: [] } }); return; }
         const inst = list[list.length - 1];
-        const embed = new EmbedBuilder().setTitle(`${inst.special ? '✨ ' : ''}Last catch: ${inst.name}`).setColor(inst.special ? 0xf1c40f : 0x3498db)
-          .setThumbnail(flagImageUrl(inst.code)).setDescription(`Caught <t:${Math.floor(inst.caughtAt / 1000)}:R> by **${targetUser.username}**`);
-        await interaction.reply({ embeds: [embed] });
+        await interaction.reply({ content: `## ${inst.special ? '✨ ' : ''}Last catch: ${inst.name}\nCaught <t:${Math.floor(inst.caughtAt / 1000)}:R> by **${targetUser.username}**` });
         return;
       }
 
@@ -2147,8 +2149,8 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
         const newlyReceiver = checkAchievements(target.id);
         saveData(data);
         await interaction.reply({ content: `✅ Gave **${inst.name}** (#${inst.id.slice(-5)}) to **${target.username}**.`, allowedMentions: { parse: [] } });
-        if (newlyGiver.length) await interaction.followUp({ embeds: [achievementUnlockEmbed(interaction.user, newlyGiver)] }).catch(() => {});
-        if (newlyReceiver.length) await interaction.followUp({ content: `<@${target.id}>`, embeds: [achievementUnlockEmbed(target, newlyReceiver)], allowedMentions: { users: [target.id] } }).catch(() => {});
+        if (newlyGiver.length) await interaction.followUp({ content: achievementUnlockText(interaction.user, newlyGiver) }).catch(() => {});
+        if (newlyReceiver.length) await interaction.followUp({ content: `<@${target.id}>\n${achievementUnlockText(target, newlyReceiver)}`, allowedMentions: { users: [target.id] } }).catch(() => {});
         return;
       }
 
@@ -2166,9 +2168,8 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
         for (const inst of list) { (grouped[inst.name] ??= []).push(inst); }
         const dupes = Object.entries(grouped).filter(([, insts]) => insts.length > 1).sort((a, b) => b[1].length - a[1].length);
         if (!dupes.length) { await interaction.reply({ content: "You don't have any duplicates.", ephemeral: true }); return; }
-        const embed = new EmbedBuilder().setTitle('📑 Your duplicates').setColor(0x9b59b6)
-          .setDescription(dupes.map(([cname, insts]) => `**${cname}** ×${insts.length}`).join('\n'));
-        await interaction.reply({ embeds: [embed], ephemeral: true });
+        const content = ['## 📑 Your duplicates', dupes.map(([cname, insts]) => `**${cname}** ×${insts.length}`).join('\n')].join('\n');
+        await interaction.reply({ content, ephemeral: true });
         return;
       }
 
@@ -2179,12 +2180,16 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
         const onlyMine = [...mine].filter((n) => !theirs.has(n));
         const onlyTheirs = [...theirs].filter((n) => !mine.has(n));
         const shared = [...mine].filter((n) => theirs.has(n));
-        const embed = new EmbedBuilder().setTitle(`🔍 ${interaction.user.username} vs ${target.username}`).setColor(0x95a5a6).addFields(
-          { name: `Only ${interaction.user.username} has (${onlyMine.length})`, value: onlyMine.slice(0, 20).join(', ') || '_none_', inline: false },
-          { name: `Only ${target.username} has (${onlyTheirs.length})`, value: onlyTheirs.slice(0, 20).join(', ') || '_none_', inline: false },
-          { name: `Both have (${shared.length})`, value: `${shared.length} countries in common`, inline: false },
-        );
-        await interaction.reply({ embeds: [embed] });
+        const content = [
+          `## 🔍 ${interaction.user.username} vs ${target.username}`,
+          `### Only ${interaction.user.username} has (${onlyMine.length})`,
+          onlyMine.slice(0, 20).join(', ') || '_none_',
+          `### Only ${target.username} has (${onlyTheirs.length})`,
+          onlyTheirs.slice(0, 20).join(', ') || '_none_',
+          `### Both have (${shared.length})`,
+          `${shared.length} countries in common`,
+        ].join('\n');
+        await interaction.reply({ content });
         return;
       }
 
@@ -2275,7 +2280,7 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
             { name: 'Worth', value: `${rewardValue}`, inline: true },
           );
         await interaction.reply({ embeds: [embed] });
-        if (newlyUnlocked.length) await interaction.followUp({ embeds: [achievementUnlockEmbed(interaction.user, newlyUnlocked)] }).catch(() => {});
+        if (newlyUnlocked.length) await interaction.followUp({ content: achievementUnlockText(interaction.user, newlyUnlocked) }).catch(() => {});
         return;
       }
     }
@@ -2345,8 +2350,8 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
                   unlockSessionItems(s);
                   activeTrades.delete(key);
                   await btn.update({ content: tradeMessageContent(s, '✅ Trade complete!'), embeds: [], components: [] }).catch(() => {});
-                  if (newlyA.length) await btn.followUp({ content: `<@${s.userA}>`, embeds: [achievementUnlockEmbed({ username: btn.guild.members.cache.get(s.userA)?.user?.username || 'Trader' }, newlyA)], allowedMentions: { users: [s.userA] } }).catch(() => {});
-                  if (newlyB.length) await btn.followUp({ content: `<@${s.userB}>`, embeds: [achievementUnlockEmbed({ username: btn.guild.members.cache.get(s.userB)?.user?.username || 'Trader' }, newlyB)], allowedMentions: { users: [s.userB] } }).catch(() => {});
+                  if (newlyA.length) await btn.followUp({ content: `<@${s.userA}>\n${achievementUnlockText({ username: btn.guild.members.cache.get(s.userA)?.user?.username || 'Trader' }, newlyA)}`, allowedMentions: { users: [s.userA] } }).catch(() => {});
+                  if (newlyB.length) await btn.followUp({ content: `<@${s.userB}>\n${achievementUnlockText({ username: btn.guild.members.cache.get(s.userB)?.user?.username || 'Trader' }, newlyB)}`, allowedMentions: { users: [s.userB] } }).catch(() => {});
                   collector.stop();
                   return;
                 }
@@ -2979,7 +2984,7 @@ const handleInteraction = (interaction) => guildContext.run({ guildId: interacti
         const newlyUnlocked = checkAchievements(target.id);
         saveData(data);
         await interaction.reply({ content: `✅ Gave **${target.username}** ${special ? '✨ ' : ''}**${country.name}**${country.historical ? ' 🏺' : ''}${country.prismatic ? ' 🌈' : ''}${country.adminOnly ? ' 🛡️' : ''}.`, allowedMentions: { parse: [] } });
-        if (newlyUnlocked.length) await interaction.followUp({ content: `<@${target.id}>`, embeds: [achievementUnlockEmbed(target, newlyUnlocked)], allowedMentions: { users: [target.id] } }).catch(() => {});
+        if (newlyUnlocked.length) await interaction.followUp({ content: `<@${target.id}>\n${achievementUnlockText(target, newlyUnlocked)}`, allowedMentions: { users: [target.id] } }).catch(() => {});
         return;
       }
 
