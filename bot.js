@@ -1574,6 +1574,7 @@ async function finalizeCatch(guildId, user, pending, member) {
   runtime.pendingByMessage.delete(pending.messageId);
   const uid = user.id;
   const list = (data.flagCollections[uid] ??= []);
+  const alreadyOwned = list.some((i) => i.name === pending.name);
   data.flagCatchSeq = (data.flagCatchSeq || 0) + 1;
   const instance = {
     id: `f_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`, code: pending.code, name: pending.name, special: pending.special,
@@ -1587,7 +1588,12 @@ async function finalizeCatch(guildId, user, pending, member) {
   const value = flagValue(instance);
   const tmpl = instance.fromEvent ? data.flagEvents[instance.fromEvent] : null;
   const lines = [catchTag(instance)];
-  lines.push(pending.special ? 'A **shiny** catch — lucky!' : 'Added to their collection.');
+  // The generic "Added to their collection." line only makes sense for a
+  // plain, new, non-event catch — an event/Easter catch gets its own line
+  // below instead, a shiny always gets called out, and a straight duplicate
+  // (they already own this country) doesn't need either line at all.
+  if (pending.special) lines.push('A **shiny** catch — lucky!');
+  else if (!instance.fromEvent && !instance.easterEgg && !alreadyOwned) lines.push('Added to their collection.');
   lines.push(`${tier.emoji} **${tier.name}** — worth **${value}**.`);
   if (instance.fromEvent) {
     // Always say the event's phrase, same fallback as the spawn message.
@@ -3216,3 +3222,4 @@ client.on('messageCreate', (message) => {
   client.on('error', (e) => console.error('Discord client error:', e));
   client.login(process.env.BOT_TOKEN).catch((e) => console.error('LOGIN FAILED:', e && e.message ? e.message : e));
 })();
+
